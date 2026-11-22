@@ -263,6 +263,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       dot.className = '';
       if (document.hidden) { stat.textContent = 'paused'; return; }  // we dropped it on purpose
       stat.textContent = 'reconnecting…'; releaseAll(); scheduleReconnect();
+      refreshStatus();   // surfaces a rejected token instead of "reconnecting" forever
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
     ws.onmessage = (e) => { try { const m = JSON.parse(e.data); if (m.error) stat.textContent = '⚠ ' + m.error; } catch(_){} };
@@ -356,8 +357,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     const R = pad.clientWidth / 2 - nub.clientWidth / 2;
     nub.style.transform = 'translate(calc(-50% + ' + (x * R) + 'px), calc(-50% + ' + (y * R) + 'px))';
   }
+  const stickDeflected = { left: false, right: false };
   function sendStick(side, x, y) {
     moveNub(side, x, y);
+    stickDeflected[side] = x !== 0 || y !== 0;
     send({ action: 'stick', stick: side, x: +x.toFixed(3), y: +y.toFixed(3) });
   }
   function bindStick(el) {
@@ -435,6 +438,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
     startRepeat(b);
   });
   window.addEventListener('keyup', (e) => {
+    const stickKey = e.key.toLowerCase();
+    const sk = STICK_KEYS[stickKey];
+    if (sk) {
+      e.preventDefault();
+      if (stickHeld.delete(stickKey)) recomputeStick(sk[0]);
+      return;
+    }
     const b = KEYMAP[e.key];
     if (!b) return;
     e.preventDefault();
@@ -498,8 +508,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     });
     stickHeld.clear();
     document.querySelectorAll('.stick.active').forEach((el) => el.classList.remove('active'));
-    sendStick('left', 0, 0);
-    sendStick('right', 0, 0);
+    // Only recenter a stick that is actually deflected: an idle page must send
+    // nothing, or losing focus would count as input and wake/link the console.
+    ['left', 'right'].forEach((side) => { if (stickDeflected[side]) sendStick(side, 0, 0); });
   }
   window.addEventListener('blur', releaseAll);   // lost focus but still visible: just let go of inputs
   window.addEventListener('focus', goOnline);     // refocused: make sure we're live again

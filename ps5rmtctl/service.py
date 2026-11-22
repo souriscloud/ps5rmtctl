@@ -153,7 +153,9 @@ class PS5Service:
     async def release(self, name: str) -> str:
         button = resolve(name)
         async with self._lock:
-            await self.ensure_connected()
+            # Nothing can be held without a session, so never link/wake to release.
+            if not self._is_ready():
+                return button
             await self.controller.async_button(button, "release")
             self._touch()
         return button
@@ -165,11 +167,14 @@ class PS5Service:
         console until changed, so a single STATE packet per change is enough —
         no background streaming thread needed.
         """
-        side = (side or "").strip().lower()
+        side = str(side or "").strip().lower()
         if side not in ("left", "right"):
             raise PS5Error(f"Invalid stick {side!r}: expected 'left' or 'right'.")
         x, y = clamp_unit(x), clamp_unit(y)
         async with self._lock:
+            # Centering is a no-op without a session; never link/wake just for it.
+            if x == 0.0 and y == 0.0 and not self._is_ready():
+                return {"stick": side, "x": x, "y": y}
             await self.ensure_connected()
             self.controller.stick(side, point=(x, y))
             self.controller.update_sticks()
@@ -197,11 +202,12 @@ class PS5Service:
         async with self._lock:
             await self.ensure_connected()
             await self.controller.async_button(button, "press")
-            try:
-                await asyncio.sleep(duration)
-            finally:
-                await self.controller.async_button(button, "release")
             self._touch()
+        # Sleep outside the lock so Unlink and other input still work mid-hold.
+        try:
+            await asyncio.sleep(duration)
+        finally:
+            await self.release(button)
         return button
 
     async def run_idle_watcher(self) -> None:

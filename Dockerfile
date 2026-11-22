@@ -1,17 +1,16 @@
 # Alpine (musl) image for the ps5rmtctl network control server.
 #
 # Build notes:
-#  - Python 3.9: netifaces 0.11.0 does NOT compile on the C API of 3.11+.
 #  - cryptography & aiohttp ship musllinux wheels, so no Rust/long compiles.
 #  - netifaces (a hard pyremoteplay dep) has NO musl wheel, so it is compiled
 #    from source in the build stage (gcc + headers); the runtime stage stays slim.
 #  - Alpine's gcc 14 makes -Wint-conversion fatal, which breaks netifaces'
 #    gateways() on musl; CFLAGS below demotes it (we never call gateways()).
-#  - Lower friction alternative if you don't need Alpine: python:3.9-slim
+#  - Lower friction alternative if you don't need Alpine: python:3.13-slim
 #    (Debian) — older gcc compiles netifaces with no CFLAGS workaround.
 
 # ---- build stage -----------------------------------------------------------
-FROM python:3.9-alpine AS build
+FROM python:3.13-alpine AS build
 RUN apk add --no-cache gcc musl-dev libffi-dev
 WORKDIR /app
 COPY pyproject.toml ./
@@ -24,7 +23,7 @@ RUN python -m venv /opt/venv \
  && CFLAGS="-Wno-int-conversion" /opt/venv/bin/pip install --no-cache-dir .
 
 # ---- runtime stage ---------------------------------------------------------
-FROM python:3.9-alpine AS runtime
+FROM python:3.13-alpine AS runtime
 COPY --from=build /opt/venv /opt/venv
 # HOME=/data so pyremoteplay's profile (~/.pyremoteplay/.profile.json) and our
 # config (~/.ps5rmtctl) both land in the mounted volume.

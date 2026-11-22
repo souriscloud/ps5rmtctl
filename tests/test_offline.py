@@ -99,8 +99,157 @@ def test_webui_has_sticks_and_pwa():
     assert "STICK_KEYS" in html
 
 
+class _FakeController:
+    def __init__(self):
+        self.calls = []
+
+    async def async_button(self, button, action, delay=0):
+        self.calls.append((button, action))
+
+    def stick(self, side, point):
+        self.calls.append(("stick", side, point))
+
+    def update_sticks(self):
+        pass
+
+
+class _FakeSession:
+    is_ready = True
+    error = ""
+
+
+class _FakeDevice:
+    """A console in rest mode that records wakeups and sessions."""
+
+    status_name = "standby"
+    app_name = None
+
+    def __init__(self, on=False):
+        self.is_on = on
+        self.session = None
+        self.controller = _FakeController()
+        self.wakeups = 0
+
+    def disconnect(self):
+        self.session = None
+
+    async def async_get_status(self):
+        return {}
+
+    def wakeup(self, user=None):
+        self.wakeups += 1
+        self.is_on = True
+
+    async def async_wait_for_wakeup(self, timeout):
+        return True
+
+    def create_session(self, user, loop=None, receiver=None):
+        self.session = _FakeSession()
+        return self.session
+
+    async def connect(self):
+        return True
+
+    async def async_wait_for_session(self, timeout):
+        return True
+
+
+def _fake_service(on=False):
+    from ps5rmtctl.service import PS5Service
+
+    service = PS5Service("192.0.2.1", "u", idle_timeout=0)
+    service.ps5.device = _FakeDevice(on=on)
+    return service, service.ps5.device
+
+
+def test_idle_inputs_never_wake_or_link():
+    import asyncio
+
+    service, device = _fake_service()
+
+    async def scenario():
+        await service.stick("left", 0, 0)
+        await service.release("CROSS")
+
+    asyncio.run(scenario())
+    assert device.wakeups == 0 and device.session is None
+
+
+def test_hold_does_not_block_disconnect():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+
+    async def scenario():
+        hold = asyncio.ensure_future(service.hold("R2", duration=5))
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(service.disconnect(), 0.5)
+        hold.cancel()
+        await asyncio.gather(hold, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert device.session is None
+
+
+def test_bad_input_gets_clean_errors():
+    import asyncio
+
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from ps5rmtctl.server import build_app
+
+    service, _ = _fake_service(on=True)
+
+    async def scenario():
+        async with TestClient(TestServer(build_app(service, "tok"))) as client:
+            for path, body in (
+                ("/api/tap", "not json"),
+                ("/api/press", "{}"),
+                ("/api/hold", '{"button":"r2","duration":3600}'),
+                ("/api/stick", '{"stick":5}'),
+            ):
+                response = await client.post(path + "?token=tok", data=body)
+                assert response.status == 400, (path, response.status)
+            assert (await client.get("/api/status?token=%C3%A9")).status == 401
+
+            ws = await client.ws_connect("/ws?token=tok")
+            for bad in ("not json", "[]", '{"action":"hold","button":"r2","duration":"x"}'):
+                await ws.send_str(bad)
+                assert "error" in await asyncio.wait_for(ws.receive_json(), 1), bad
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_credentials_are_private():
+    import os
+    import stat
+    import tempfile
+
+    from ps5rmtctl import config
+
+    saved = config.CONFIG_DIR, config.CONFIG_PATH
+    with tempfile.TemporaryDirectory() as tmp:
+        config.CONFIG_DIR = config.pathlib.Path(tmp) / "cfg"
+        config.CONFIG_PATH = config.CONFIG_DIR / "config.json"
+        try:
+            config.save_config({"token": "x"})
+            if os.name == "posix":
+                assert stat.S_IMODE(config.CONFIG_PATH.stat().st_mode) == 0o600
+                assert stat.S_IMODE(config.CONFIG_DIR.stat().st_mode) == 0o700
+        finally:
+            config.CONFIG_DIR, config.CONFIG_PATH = saved
+
+
+def test_webui_releases_stick_keys_and_stays_quiet_when_idle():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    assert "stickHeld.delete(stickKey)" in html
+    assert "if (stickDeflected[side]) sendStick(side, 0, 0)" in html
+
+
 def _run():
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
         t()
         print(f"  ok  {t.__name__}")

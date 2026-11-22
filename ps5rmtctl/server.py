@@ -23,8 +23,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
-from typing import Optional
+import math
+from typing import List
 
 from aiohttp import WSMsgType, web
 
@@ -38,6 +40,62 @@ _LOGGER = logging.getLogger(__name__)
 _PROTECTED_PREFIXES = ("/api/", "/ws")
 _UNPROTECTED = ("/api/buttons",)
 
+# Input limits, so one request can't tie up the console session indefinitely.
+MAX_HOLD_SECONDS = 30.0
+MAX_TAP_SECONDS = 2.0
+MAX_TAP_BUTTONS = 32
+
+
+class BadRequest(ValueError):
+    """Client sent a malformed or out-of-range request."""
+
+
+def _parse_object(text: str) -> dict:
+    try:
+        data = json.loads(text)
+    except ValueError:
+        raise BadRequest("invalid JSON") from None
+    if not isinstance(data, dict):
+        raise BadRequest("expected a JSON object")
+    return data
+
+
+async def _json_body(request: web.Request) -> dict:
+    return _parse_object(await request.text())
+
+
+def _number(data: dict, key: str, default: float, maximum: float) -> float:
+    value = data.get(key, default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise BadRequest(f"{key} must be a number")
+    value = float(value)
+    if not math.isfinite(value) or not 0 <= value <= maximum:
+        raise BadRequest(f"{key} must be between 0 and {maximum:g}")
+    return value
+
+
+def _button(data: dict):
+    if "button" not in data:
+        raise BadRequest("missing button")
+    return data["button"]
+
+
+def _buttons(data: dict) -> List:
+    buttons = data.get("buttons") or [_button(data)]
+    if not isinstance(buttons, list):
+        raise BadRequest("buttons must be a list")
+    if len(buttons) > MAX_TAP_BUTTONS:
+        raise BadRequest(f"at most {MAX_TAP_BUTTONS} buttons")
+    return buttons
+
+
+def _stick_args(data: dict):
+    side = data.get("stick", "left")
+    side = side.strip().lower() if isinstance(side, str) else side
+    if side not in ("left", "right"):
+        raise BadRequest("stick must be 'left' or 'right'")
+    return side, data.get("x", 0.0), data.get("y", 0.0)
+
 
 def _check_token(request: web.Request, token: str) -> bool:
     supplied = request.headers.get("Authorization", "")
@@ -45,7 +103,10 @@ def _check_token(request: web.Request, token: str) -> bool:
         supplied = supplied[len("Bearer "):]
     if not supplied:
         supplied = request.query.get("token", "")
-    return hmac.compare_digest(supplied, token)
+    # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
+    return hmac.compare_digest(
+        supplied.encode("utf-8", "surrogateescape"), token.encode("utf-8", "surrogateescape")
+    )
 
 
 @web.middleware
@@ -57,7 +118,10 @@ async def _auth_middleware(request: web.Request, handler):
         needs_auth = False
     if needs_auth and not _check_token(request, token):
         return web.json_response({"error": "unauthorized"}, status=401)
-    return await handler(request)
+    try:
+        return await handler(request)
+    except BadRequest as exc:
+        return web.json_response({"error": str(exc)}, status=400)
 
 
 def _service(request: web.Request) -> PS5Service:
@@ -104,41 +168,33 @@ async def handle_disconnect(request: web.Request) -> web.Response:
 
 
 async def handle_tap(request: web.Request) -> web.Response:
-    data = await request.json()
-    buttons = data.get("buttons") or ([data["button"]] if data.get("button") else [])
-    if not buttons:
-        return web.json_response({"error": "no buttons given"}, status=400)
-    return await _run_action(
-        _service(request).tap(
-            buttons,
-            delay=float(data.get("delay", 0.1)),
-            gap=float(data.get("gap", 0.08)),
-        )
-    )
+    data = await _json_body(request)
+    buttons = _buttons(data)
+    delay = _number(data, "delay", 0.1, MAX_TAP_SECONDS)
+    gap = _number(data, "gap", 0.08, MAX_TAP_SECONDS)
+    return await _run_action(_service(request).tap(buttons, delay=delay, gap=gap))
 
 
 async def handle_press(request: web.Request) -> web.Response:
-    data = await request.json()
-    return await _run_action(_service(request).press(data["button"]))
+    data = await _json_body(request)
+    return await _run_action(_service(request).press(_button(data)))
 
 
 async def handle_release(request: web.Request) -> web.Response:
-    data = await request.json()
-    return await _run_action(_service(request).release(data["button"]))
+    data = await _json_body(request)
+    return await _run_action(_service(request).release(_button(data)))
 
 
 async def handle_hold(request: web.Request) -> web.Response:
-    data = await request.json()
-    return await _run_action(
-        _service(request).hold(data["button"], duration=float(data.get("duration", 1.0)))
-    )
+    data = await _json_body(request)
+    button = _button(data)
+    duration = _number(data, "duration", 1.0, MAX_HOLD_SECONDS)
+    return await _run_action(_service(request).hold(button, duration=duration))
 
 
 async def handle_stick(request: web.Request) -> web.Response:
-    data = await request.json()
-    return await _run_action(
-        _service(request).stick(data.get("stick", "left"), data.get("x", 0.0), data.get("y", 0.0))
-    )
+    data = await _json_body(request)
+    return await _run_action(_service(request).stick(*_stick_args(data)))
 
 
 # ---------------------------------------------------------------- PWA assets
@@ -210,21 +266,22 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             if msg.type != WSMsgType.TEXT:
                 continue
             try:
-                data = msg.json()
+                data = _parse_object(msg.data)
                 action = data.get("action")
                 if action == "tap":
-                    buttons = data.get("buttons") or [data["button"]]
-                    await service.tap(buttons, delay=float(data.get("delay", 0.1)))
-                elif action == "press":
-                    await service.press(data["button"])
-                elif action == "release":
-                    await service.release(data["button"])
-                elif action == "stick":
-                    await service.stick(
-                        data.get("stick", "left"), data.get("x", 0.0), data.get("y", 0.0)
+                    await service.tap(
+                        _buttons(data), delay=_number(data, "delay", 0.1, MAX_TAP_SECONDS)
                     )
+                elif action == "press":
+                    await service.press(_button(data))
+                elif action == "release":
+                    await service.release(_button(data))
+                elif action == "stick":
+                    await service.stick(*_stick_args(data))
                 elif action == "hold":
-                    await service.hold(data["button"], duration=float(data.get("duration", 1.0)))
+                    await service.hold(
+                        _button(data), duration=_number(data, "duration", 1.0, MAX_HOLD_SECONDS)
+                    )
                 elif action == "wake":
                     await service.wake()
                 elif action == "connect":
@@ -235,7 +292,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                     await ws.send_json({"error": f"unknown action: {action!r}"})
                     continue
                 await ws.send_json({"ok": True, "action": action})
-            except (UnknownButton, KeyError) as exc:
+            except (UnknownButton, BadRequest) as exc:
                 await ws.send_json({"error": f"bad request: {exc}"})
             except PS5Error as exc:
                 await ws.send_json({"error": str(exc)})
@@ -286,7 +343,7 @@ def build_app(service: PS5Service, token: str) -> web.Application:
     return app
 
 
-def serve(service: PS5Service, token: str, host: str = "0.0.0.0", port: int = 8645) -> None:
+def serve(service: PS5Service, token: str, host: str = "127.0.0.1", port: int = 8645) -> None:
     """Blocking: run the API server until interrupted."""
     app = build_app(service, token)
     web.run_app(app, host=host, port=port, print=None)

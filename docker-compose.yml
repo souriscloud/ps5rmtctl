@@ -13,8 +13,9 @@ services:
     volumes:
       - ./data:/data
     ports:
-      # host:container — reachable from the host (and its Tailscale IP).
-      - "8645:8645"
+      # Localhost only by default. Set PS5RMTCTL_PUBLISH_IP in .env to the
+      # host's Tailscale IP to reach it from your other devices.
+      - "${PS5RMTCTL_PUBLISH_IP:-127.0.0.1}:8645:8645"
     # Auto-release the session after N seconds idle (override via .env).
     command: ["serve", "--bind", "0.0.0.0", "--port", "8645", "--idle-timeout", "${PS5RMTCTL_IDLE_TIMEOUT:-120}"]
 

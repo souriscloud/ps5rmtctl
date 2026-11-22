@@ -29,8 +29,26 @@ CONFIG_DIR = pathlib.Path(
 CONFIG_PATH = CONFIG_DIR / "config.json"
 
 
+def _restrict(path: pathlib.Path, mode: int) -> None:
+    """Best-effort chmod (some mounts and Windows don't support it)."""
+    try:
+        if path.exists():
+            path.chmod(mode)
+    except OSError:
+        pass
+
+
+def harden_permissions() -> None:
+    """Make stored credentials readable by the current user only."""
+    for directory in (CONFIG_DIR, PYRP_DIR):
+        _restrict(directory, 0o700)
+    for file in (CONFIG_PATH, PYRP_DIR / ".profile.json"):
+        _restrict(file, 0o600)
+
+
 def ensure_dir() -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    _restrict(CONFIG_DIR, 0o700)
 
 
 def init_profiles() -> None:
@@ -40,6 +58,7 @@ def init_profiles() -> None:
     """
     ensure_dir()
     PYRP_DIR.mkdir(parents=True, exist_ok=True)
+    harden_permissions()
 
 
 def load_config() -> dict:
@@ -54,8 +73,10 @@ def load_config() -> dict:
 
 def save_config(config: dict) -> None:
     ensure_dir()
-    with open(CONFIG_PATH, "w", encoding="utf-8") as fh:
+    fd = os.open(str(CONFIG_PATH), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
         json.dump(config, fh, indent=2)
+    _restrict(CONFIG_PATH, 0o600)
 
 
 def update_config(**kwargs) -> dict:

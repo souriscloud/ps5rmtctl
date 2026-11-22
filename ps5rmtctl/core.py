@@ -99,6 +99,7 @@ class PS5:
         profiles = Profiles.load()
         profiles.update_user(profile)
         profiles.save()
+        config.harden_permissions()
         return profile.name
 
     @staticmethod

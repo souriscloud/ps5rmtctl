@@ -224,15 +224,23 @@ def cmd_remote(args) -> int:
     return 0
 
 
+_PLACEHOLDER_TOKEN = "generate-a-long-random-string"
+
+
 def _resolve_token(args) -> str:
     """Token precedence: --token > env > config; generate + persist if absent."""
     token = getattr(args, "token", None) or os.environ.get("PS5RMTCTL_TOKEN") or config.get_default("token")
+    if token == _PLACEHOLDER_TOKEN:
+        raise PS5Error("PS5RMTCTL_TOKEN is still the .env.example placeholder. Set a random value.")
     if not token:
         import secrets
 
-        token = secrets.token_urlsafe(16)
+        token = secrets.token_urlsafe(24)
         config.update_config(token=token)
-        print("Generated a new API token and saved it to config.")
+        print(f"Generated a new API token and saved it to {config.CONFIG_PATH}.")
+        # Only show it on a real terminal, so it never lands in service/container logs.
+        if sys.stdout.isatty():
+            print(f"  token:  {token}")
     return token
 
 
@@ -248,8 +256,7 @@ def cmd_serve(args) -> int:
     service = PS5Service(host, user, idle_timeout=args.idle_timeout)
     print(f"PS5 control server  (user '{user}' -> console {host})")
     print(f"  bind:   http://{args.bind}:{args.port}/")
-    print(f"  token:  {token}")
-    print(f"  open:   http://<server-ip>:{args.port}/?token={token}")
+    print(f"  open:   http://<server-ip>:{args.port}/?token=<token>")
     print("Ctrl-C to stop.\n")
     serve(service, token, host=args.bind, port=args.port)
     return 0
@@ -389,7 +396,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_remote)
 
     sp = sub.add_parser("serve", help="Run the network control server (warm session + web UI + API)")
-    sp.add_argument("--bind", default="0.0.0.0", help="Interface to bind (use your Tailscale IP to restrict access)")
+    sp.add_argument("--bind", default="127.0.0.1",
+                    help="Interface to bind (default: localhost only; use your Tailscale IP for remote access)")
     sp.add_argument("--port", type=int, default=8645)
     sp.add_argument("--token", help="API token (else env PS5RMTCTL_TOKEN, else config, else generated)")
     sp.add_argument("--idle-timeout", type=float, default=120.0,

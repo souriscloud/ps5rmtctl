@@ -21,13 +21,13 @@ can even be woken from rest mode.
 - A PS5 with **Remote Play enabled** (Settings → System → Remote Play).
 - A PSN account (used once to mint credentials).
 - The Mac and PS5 on the same network.
-- Python 3.9 (the bundled `.venv` uses the system Python, where every native
-  dependency has a prebuilt arm64 wheel).
+- Python 3.12 or newer (3.13 recommended). `netifaces` is compiled during
+  install on macOS and Linux, so a C compiler must be available.
 
 ## Install
 
 ```bash
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/pip install -e .
 ```
 
@@ -110,7 +110,9 @@ like **Tailscale**, so it's encrypted and low-latency from anywhere.
 .venv/bin/python -m ps5rmtctl serve --bind 100.x.y.z --port 8645
 ```
 
-It prints an API token (generated and saved on first run). Then on any device:
+Without `--bind` it listens on localhost only. On first run it generates an API
+token, saves it to `~/.ps5rmtctl/config.json` (mode `600`), and shows it once on
+an interactive terminal. Then on any device:
 
 ```
 http://<server-ip>:8645/?token=<token>
@@ -183,12 +185,12 @@ resources, then reconnects and refreshes instantly when you return to it.
 The session credentials are not machine-bound — copy the profile you already
 made, or re-run `login`/`register` on the desktop.
 
-**Windows** (the awkward dep is `netifaces`, which only has Windows wheels up to
-Python 3.8):
+**Windows:** use the Docker setup below. Running natively also works, but
+`netifaces` has no Windows wheels for supported Python versions, so it needs the
+MSVC build tools:
 
-1. Install **Python 3.8, 64-bit** from python.org (Python 3.9+ on Windows would
-   need MSVC build tools to compile `netifaces`).
-2. `py -3.8 -m venv .venv && .venv\Scripts\pip install -e .`
+1. Install **Python 3.13, 64-bit** and the **Visual Studio C++ Build Tools**.
+2. `py -3.13 -m venv .venv && .venv\Scripts\pip install -e .`
 3. Copy `~/.pyremoteplay/.profile.json` (from the Mac) to
    `%USERPROFILE%\.pyremoteplay\.profile.json` — or run `login` + `register` there.
 4. `.venv\Scripts\python -m ps5rmtctl --host <console-ip> --user <psn-online-id> serve --bind <tailscale-ip>`
@@ -198,8 +200,7 @@ Python 3.8):
 > The interactive `remote` CLI is Unix-only (it uses `termios`); `serve` is
 > cross-platform. On the Windows desktop you'll use `serve`.
 
-**Linux** is simplest (`netifaces` builds/has wheels readily) — same steps with
-Python 3.9–3.11.
+**Linux** is simplest (`netifaces` builds readily) — same steps with Python 3.12+.
 
 ### Docker (Alpine)
 
@@ -215,12 +216,15 @@ docker compose up -d --build
 
 Open `http://<docker-host>:8645/?token=<token>`.
 
+The port is published on the Docker host's localhost by default. To reach it
+over Tailscale, set `PS5RMTCTL_PUBLISH_IP` in `.env` to the host's Tailscale IP.
+
 Notes, all verified by building/running the image:
 
-- **Python 3.9 base** — `netifaces` doesn't compile on 3.11+'s C API.
+- **Python 3.13 base.**
 - **Alpine/musl + gcc 14** needs `CFLAGS=-Wno-int-conversion` (the Dockerfile
   sets it) because netifaces' unused `gateways()` assumes glibc's `struct
-  msghdr`. For zero workarounds, swap the base to `python:3.9-slim` (Debian).
+  msghdr`. For zero workarounds, swap the base to `python:3.13-slim` (Debian).
 - **Networking actually works through Docker's NAT.** A full Remote Play session
   + button input was confirmed from inside a bridge-NAT'd container — because we
   only use unicast UDP (no broadcast). So the default bridge + `-p 8645:8645`
@@ -247,7 +251,7 @@ webui.py    self-contained touch web UI served at /
 buttons.py  friendly-name -> canonical-button resolution
 config.py   default host/user/token storage under ~/.ps5rmtctl
 
-Dockerfile, docker-compose.yml   Alpine container deploy (Python 3.9, bridge net)
+Dockerfile, docker-compose.yml   Alpine container deploy (Python 3.13, bridge net)
 .github/workflows/ci.yml         CI: offline tests + ruff on every push / PR
 ```
 

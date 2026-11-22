@@ -6,13 +6,18 @@ build-backend = "setuptools.build_meta"
 name = "ps5rmtctl"
 version = "0.1.0"
 description = "Blind (no-video) PlayStation 5 remote control over the network, built on PS Remote Play."
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 dependencies = [
     # Core PS Remote Play protocol implementation. GUI/video extras are intentionally omitted.
     "pyremoteplay==0.7.6",
     # pyremoteplay 0.7.6 does `from pyee import ExecutorEventEmitter`, which only
     # exists in pyee < 9. Pin it so the import does not break.
     "pyee<9",
+    # Used directly by the control server.
+    "aiohttp>=3.9",
+    # pyps4-2ndscreen imports this but doesn't declare it; aiohttp stopped
+    # pulling it in on Python 3.11+.
+    "async-timeout>=4.0",
 ]
 
 [project.scripts]
