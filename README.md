@@ -112,15 +112,40 @@ like **Tailscale**, so it's encrypted and low-latency from anywhere.
 
 Without `--bind` it listens on localhost only. On first run it generates an API
 token, saves it to `~/.ps5rmtctl/config.json` (mode `600`), and shows it once on
-an interactive terminal. Then on any device:
+an interactive terminal. Then open this on any device and enter the token:
 
 ```
-http://<server-ip>:8645/?token=<token>
+http://<server-ip>:8645/
 ```
 
 That serves a full touch gamepad — D-pad, face buttons, shoulders/triggers, the
-system row (Create / PS / Pad / Options) and **two analog thumbsticks**. The
-page caches the token, so afterwards just open the host with no `?token=`.
+system row (Create / PS / Pad / Options) and **two analog thumbsticks**.
+
+### Sign-in and security
+
+- **Browser sign-in.** The token is exchanged once for a long-lived (1 year)
+  `HttpOnly`, `SameSite=Strict` cookie. The cookie holds a signed session value,
+  never the token, and the page stores nothing itself. **Sign out** ends that
+  session (sign-outs are remembered until the server restarts).
+- **Sign out everywhere** by changing the API token, which invalidates every
+  session.
+- **Old `?token=` links** still work for the page: `/?token=<token>` signs you in
+  and redirects to a clean URL. `/api/*` and `/ws` no longer accept `?token=`.
+- **Tokens must be at least 16 characters**, or the server refuses to start.
+  Generate one with
+  `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+- **Failed sign-ins are rate limited** to 10 per 5 minutes per client.
+- **Cross-site protection.** Cookie-authenticated POSTs and the WebSocket must
+  carry a matching `Origin`. Bearer-token API clients are unaffected.
+
+**Behind a reverse proxy**, set `PS5RMTCTL_TRUSTED_PROXIES` (or
+`--trusted-proxies`) to the proxy's address, as a comma-separated list of IPs or
+CIDR ranges. It is off by default, and `X-Forwarded-*` headers are ignored from
+any other peer. It enables `Secure` cookies over HTTPS, real client IPs in the
+logs, and per-client rate limiting; without it, all clients behind the proxy
+share one rate-limit bucket. With Docker's published port the proxy appears as
+the bridge gateway, which `docker network inspect` shows. The proxy must pass the
+original `Host` or send `X-Forwarded-Host`.
 
 **On-demand session (does not hog the console).** The server does *not* hold a
 Remote Play session open 24/7. It links only when you use it:
@@ -156,10 +181,12 @@ true installable PWA (with an offline service worker) when reached over
 **HTTPS** — e.g. via `tailscale serve`; over plain HTTP the service worker stays
 disabled and it's a normal "Add to Home Screen" shortcut.
 
-**API** (token via `Authorization: Bearer <t>` header or `?token=<t>`):
+**API** (token via `Authorization: Bearer <t>` header):
 
 | Method | Path | Body | Purpose |
 |---|---|---|---|
+| POST | `/api/login` | `{"token":"..."}` | browser sign-in (sets the cookie) |
+| POST | `/api/logout` | | end this browser's session |
 | GET | `/api/status` | | console + session state |
 | POST | `/api/connect` / `/api/disconnect` | | link / release the session |
 | POST | `/api/tap` | `{"buttons":["down","cross"]}` | tap a sequence |
@@ -171,8 +198,10 @@ disabled and it's a normal "Add to Home Screen" shortcut.
 
 The web UI drives everything over the WebSocket (`press` / `release` / `stick`
 messages) for low latency. If a client disconnects mid-press (phone locks,
-network blips, tab closes), the server releases every button and recenters both
-sticks, so nothing stays stuck down on the console. When the page is backgrounded
+network blips, tab closes), the server releases what that client was holding and
+leaves other clients' input alone, so nothing stays stuck down on the console.
+Input sent while the session is still linking is not queued: the press that
+started the link is applied once it is up, and the rest are dropped. When the page is backgrounded
 (phone locked / tab hidden) it drops the socket and stops polling to save
 resources, then reconnects and refreshes instantly when you return to it.
 
@@ -214,7 +243,7 @@ mkdir -p data/.pyremoteplay && cp ~/.pyremoteplay/.profile.json data/.pyremotepl
 docker compose up -d --build
 ```
 
-Open `http://<docker-host>:8645/?token=<token>`.
+Open `http://<docker-host>:8645/` and sign in with the token.
 
 The port is published on the Docker host's localhost by default. To reach it
 over Tailscale, set `PS5RMTCTL_PUBLISH_IP` in `.env` to the host's Tailscale IP.
@@ -246,7 +275,8 @@ Notes, all verified by building/running the image:
 cli.py      argparse front-end, interactive raw-key remote, `serve` command
 core.py     PS5 class: status / register / wake / one-shot async session + tap/hold
 service.py  PS5Service: warm, self-healing, on-demand session for the daemon
-server.py   aiohttp REST + WebSocket API, token auth, idle auto-release
+server.py   aiohttp REST + WebSocket API, sign-in, Origin checks, idle auto-release
+auth.py     session cookies, login rate limit, trusted-proxy + Origin helpers
 webui.py    self-contained touch web UI served at /
 buttons.py  friendly-name -> canonical-button resolution
 config.py   default host/user/token storage under ~/.ps5rmtctl

@@ -52,15 +52,14 @@ def test_remote_parser():
 def test_server_auth_and_routes():
     from aiohttp.test_utils import make_mocked_request
 
-    from ps5rmtctl.server import _check_token, build_app
+    from ps5rmtctl.server import _bearer_token, build_app
     from ps5rmtctl.service import PS5Service
 
-    # token via header and via query param
     req = make_mocked_request("GET", "/api/status", headers={"Authorization": "Bearer abc"})
-    assert _check_token(req, "abc")
-    assert not _check_token(req, "nope")
-    req_q = make_mocked_request("GET", "/ws?token=abc")
-    assert _check_token(req_q, "abc")
+    assert _bearer_token(req) == "abc"
+    # A proxy's Basic auth is not a token attempt.
+    basic = make_mocked_request("GET", "/api/status", headers={"Authorization": "Basic abc"})
+    assert _bearer_token(basic) is None
 
     app = build_app(PS5Service("1.2.3.4", "u"), "tok")
     paths = {r.resource.canonical for r in app.router.routes()}
@@ -129,12 +128,18 @@ class _FakeDevice:
         self.session = None
         self.controller = _FakeController()
         self.wakeups = 0
+        self.online = True
+        self.connects = 0
 
     def disconnect(self):
         self.session = None
 
+    @property
+    def status(self):
+        return {"status-code": 200 if self.is_on else 620}
+
     async def async_get_status(self):
-        return {}
+        return self.status if self.online else {}
 
     def wakeup(self, user=None):
         self.wakeups += 1
@@ -148,10 +153,15 @@ class _FakeDevice:
         return self.session
 
     async def connect(self):
+        self.connects += 1
         return True
 
     async def async_wait_for_session(self, timeout):
         return True
+
+
+BEARER = {"Authorization": "Bearer tok"}
+GOOD_TOKEN = "a-sufficiently-long-token"
 
 
 def _fake_service(on=False):
@@ -208,11 +218,12 @@ def test_bad_input_gets_clean_errors():
                 ("/api/hold", '{"button":"r2","duration":3600}'),
                 ("/api/stick", '{"stick":5}'),
             ):
-                response = await client.post(path + "?token=tok", data=body)
+                response = await client.post(path, data=body, headers=BEARER)
                 assert response.status == 400, (path, response.status)
-            assert (await client.get("/api/status?token=%C3%A9")).status == 401
+            bad = {"Authorization": "Bearer \u00e9"}
+            assert (await client.get("/api/status", headers=bad)).status == 401
 
-            ws = await client.ws_connect("/ws?token=tok")
+            ws = await client.ws_connect("/ws", headers=BEARER)
             for bad in ("not json", "[]", '{"action":"hold","button":"r2","duration":"x"}'):
                 await ws.send_str(bad)
                 assert "error" in await asyncio.wait_for(ws.receive_json(), 1), bad
@@ -246,6 +257,668 @@ def test_webui_releases_stick_keys_and_stays_quiet_when_idle():
 
     assert "stickHeld.delete(stickKey)" in html
     assert "if (stickDeflected[side]) sendStick(side, 0, 0)" in html
+
+
+# ------------------------------------------------------------ sign-in + origin
+def _client(service=None, token=GOOD_TOKEN, trusted=None):
+    from aiohttp import CookieJar
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from ps5rmtctl.server import build_app
+
+    if service is None:
+        service, _ = _fake_service(on=True)
+    app = build_app(service, token, trusted)
+    return TestClient(TestServer(app), cookie_jar=CookieJar(unsafe=True))
+
+
+def _origin(client):
+    return f"http://{client.host}:{client.port}"
+
+
+def test_token_strength_and_error_hint():
+    from ps5rmtctl.auth import MIN_TOKEN_LENGTH, token_problem
+
+    assert token_problem("x" * MIN_TOKEN_LENGTH) is None
+    problem = token_problem("x" * (MIN_TOKEN_LENGTH - 1))
+    assert "16" in problem and "token_urlsafe" in problem
+
+
+def test_serve_refuses_short_token():
+    import argparse
+
+    from ps5rmtctl.cli import _resolve_token
+    from ps5rmtctl.core import PS5Error
+
+    try:
+        _resolve_token(argparse.Namespace(token="short"))
+    except PS5Error as exc:
+        assert "token_urlsafe" in str(exc)
+    else:
+        raise AssertionError("short token accepted")
+
+
+def test_session_values():
+    from ps5rmtctl.auth import SESSION_MAX_AGE, SessionManager
+
+    clock = [1000.0]
+    sessions = SessionManager(GOOD_TOKEN, now=lambda: clock[0])
+    value = sessions.issue()
+    assert GOOD_TOKEN not in value and sessions.verify(value)
+    # Tampering, and a token change, invalidate it.
+    assert not sessions.verify(value[:-1] + ("0" if value[-1] != "0" else "1"))
+    assert not sessions.verify("v1.x.y.z") and not sessions.verify("\u00e9")
+    assert not SessionManager("another-long-api-token").verify(value)
+    other = sessions.issue()
+    assert sessions.revoke(value) and not sessions.verify(value) and sessions.verify(other)
+    clock[0] += SESSION_MAX_AGE + 1
+    assert not sessions.verify(other)
+
+
+def test_login_cookie_flow():
+    import asyncio
+
+    async def scenario():
+        async with _client() as client:
+            assert (await client.get("/api/status")).status == 401
+            assert (await client.get("/api/buttons")).status == 200
+            bad = await client.post("/api/login", json={"token": "wrong"})
+            assert bad.status == 401
+            surrogate = await client.post("/api/login", data='{"token":"\\ud800"}')
+            assert surrogate.status == 401
+            assert (await client.post("/api/login", json={"token": 5})).status == 400
+
+            good = await client.post("/api/login", json={"token": GOOD_TOKEN})
+            assert good.status == 200
+            header = good.headers["Set-Cookie"]
+            assert "HttpOnly" in header and "SameSite=Strict" in header
+            assert "Max-Age=31536000" in header and "Secure" not in header
+            assert GOOD_TOKEN not in header
+            assert (await client.get("/api/status")).status == 200
+
+            out = await client.post("/api/logout", headers={"Origin": _origin(client)})
+            assert out.status == 200
+            assert (await client.get("/api/status")).status == 401
+
+    asyncio.run(scenario())
+
+
+def test_logout_revokes_a_copied_cookie_and_closes_its_socket():
+    import asyncio
+
+    from ps5rmtctl.auth import SESSION_COOKIE
+
+    async def scenario():
+        async with _client() as client:
+            login = await client.post("/api/login", json={"token": GOOD_TOKEN})
+            value = login.cookies[SESSION_COOKIE].value
+            headers = {"Origin": _origin(client)}
+            ws = await client.ws_connect("/ws", headers=headers)
+            await client.post("/api/logout", headers=headers)
+            closed = await asyncio.wait_for(ws.receive(), 1)
+            assert closed.type.name in ("CLOSE", "CLOSING", "CLOSED")
+            client.session.cookie_jar.clear()
+            stale = {"Cookie": f"{SESSION_COOKIE}={value}"}
+            assert (await client.get("/api/status", headers=stale)).status == 401
+
+    asyncio.run(scenario())
+
+
+def test_query_token_migrates_to_cookie():
+    import asyncio
+
+    async def scenario():
+        async with _client() as client:
+            r = await client.get(f"/?token={GOOD_TOKEN}&x=1", allow_redirects=False)
+            assert r.status == 303 and r.headers["Location"] == "/?x=1"
+            assert "Set-Cookie" in r.headers and r.headers["Referrer-Policy"] == "no-referrer"
+            assert (await client.get("/api/status")).status == 200
+
+        async with _client() as client:
+            r = await client.get("/?token=wrong", allow_redirects=False)
+            assert r.status == 303 and r.headers["Location"] == "/"
+            assert "Set-Cookie" not in r.headers
+            # The API no longer takes a token in the URL.
+            assert (await client.get(f"/api/status?token={GOOD_TOKEN}")).status == 401
+
+    asyncio.run(scenario())
+
+
+def test_origin_checks_on_cookie_requests():
+    import asyncio
+
+    import aiohttp
+
+    async def scenario():
+        async with _client() as client:
+            await client.post("/api/login", json={"token": GOOD_TOKEN})
+            body = '{"button":"x"}'
+            for headers in ({}, {"Origin": "https://evil.example"}, {"Origin": "null"}):
+                r = await client.post("/api/press", data=body, headers=headers)
+                assert r.status == 403, headers
+            ok = await client.post("/api/press", data=body, headers={"Origin": _origin(client)})
+            assert ok.status == 200
+
+            for headers in ({}, {"Origin": "https://evil.example"}):
+                try:
+                    await client.ws_connect("/ws", headers=headers)
+                except aiohttp.WSServerHandshakeError as exc:
+                    assert exc.status == 403
+                else:
+                    raise AssertionError("cross-site WebSocket accepted")
+            ws = await client.ws_connect("/ws", headers={"Origin": _origin(client)})
+            await ws.close()
+
+        # Bearer clients are not subject to Origin checks.
+        async with _client() as client:
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}", "Origin": "https://evil.example"}
+            r = await client.post("/api/press", data='{"button":"x"}', headers=auth)
+            assert r.status == 200
+
+    asyncio.run(scenario())
+
+
+def test_origin_and_secure_cookie_behind_trusted_proxy():
+    import asyncio
+
+    forwarded = {
+        "X-Forwarded-Proto": "https",
+        "X-Forwarded-Host": "remote.example",
+        "X-Forwarded-For": "203.0.113.9",
+    }
+
+    async def scenario():
+        async with _client(trusted="127.0.0.1") as client:
+            login = await client.post("/api/login", json={"token": GOOD_TOKEN}, headers=forwarded)
+            assert "Secure" in login.headers["Set-Cookie"]
+            cookie = login.headers["Set-Cookie"].split(";")[0]
+            headers = {**forwarded, "Cookie": cookie}
+            body = '{"button":"x"}'
+            good = {**headers, "Origin": "https://remote.example"}
+            assert (await client.post("/api/press", data=body, headers=good)).status == 200
+            downgraded = {**headers, "Origin": "http://remote.example"}
+            assert (await client.post("/api/press", data=body, headers=downgraded)).status == 403
+
+        # From an untrusted peer the same headers are ignored.
+        async with _client() as client:
+            login = await client.post("/api/login", json={"token": GOOD_TOKEN}, headers=forwarded)
+            assert "Secure" not in login.headers["Set-Cookie"]
+            spoofed = {**forwarded, "Origin": "https://remote.example"}
+            assert (await client.post("/api/press", data="{}", headers=spoofed)).status == 403
+
+    asyncio.run(scenario())
+
+
+def test_same_origin_helper():
+    from ps5rmtctl.auth import same_origin as so
+
+    assert so("https://remote.example", "remote.example")
+    assert so("https://remote.example:443", "remote.example")
+    assert so("http://127.0.0.1:8645", "127.0.0.1:8645")
+    assert so("http://[::1]:8645", "[::1]:8645")
+    assert not so("https://remote.example:8443", "remote.example")
+    assert not so("https://remote.example.evil.test", "remote.example")
+    assert not so("null", "remote.example") and not so(None, "remote.example")
+    assert not so("https://remote.example", "remote.example", "http")
+    assert not so("https://remote.example:bad", "remote.example")
+
+
+def test_client_ip_only_trusts_configured_proxies():
+    from ps5rmtctl.auth import TrustedProxies, client_ip
+
+    none = TrustedProxies("")
+    assert not none and client_ip("198.51.100.7", ["203.0.113.9"], none) == "198.51.100.7"
+    trusted = TrustedProxies("198.18.0.0/15, 192.0.2.1")
+    assert client_ip("192.0.2.1", ["203.0.113.9"], trusted) == "203.0.113.9"
+    # A client-supplied prefix is ignored: walk from the right.
+    assert client_ip("192.0.2.1", ["198.51.100.66, 203.0.113.9, 198.18.1.1"], trusted) == "203.0.113.9"
+    assert client_ip("198.51.100.7", ["203.0.113.9"], trusted) == "198.51.100.7"
+    assert client_ip("192.0.2.1", [], trusted) == "192.0.2.1"
+    assert client_ip("192.0.2.1", ["garbage"], trusted) == "192.0.2.1"
+    assert client_ip("::ffff:192.0.2.1", ["203.0.113.9"], trusted) == "203.0.113.9"
+    try:
+        TrustedProxies("not-an-ip")
+    except ValueError as exc:
+        assert "not-an-ip" in str(exc)
+    else:
+        raise AssertionError("bad proxy accepted")
+
+
+def test_login_limiter_window():
+    from ps5rmtctl.auth import LoginLimiter
+
+    clock = [0.0]
+    limiter = LoginLimiter(max_failures=3, window=60, max_tracked=2, now=lambda: clock[0])
+    for _ in range(3):
+        assert limiter.retry_after("203.0.113.1") == 0
+        limiter.record_failure("203.0.113.1")
+    assert limiter.retry_after("203.0.113.1") > 0
+    assert limiter.retry_after("203.0.113.2") == 0
+    clock[0] = 61
+    assert limiter.retry_after("203.0.113.1") == 0
+    # IPv6 clients share a bucket per /64, and tracking is bounded.
+    for _ in range(3):
+        limiter.record_failure("2001:db8::1")
+    assert limiter.retry_after("2001:db8::2") > 0
+    limiter.record_failure("203.0.113.3")
+    limiter.record_failure("203.0.113.4")
+    assert len(limiter._failures) == 2
+
+
+def test_login_and_bearer_are_rate_limited():
+    import asyncio
+
+    async def scenario():
+        async with _client() as client:
+            for _ in range(10):
+                r = await client.post("/api/login", json={"token": "wrong"})
+                assert r.status == 401
+            r = await client.post("/api/login", json={"token": GOOD_TOKEN})
+            assert r.status == 429 and int(r.headers["Retry-After"]) > 0
+            bearer = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            assert (await client.get("/api/status", headers=bearer)).status == 429
+            assert (await client.get("/api/buttons")).status == 200
+
+        async with _client() as client:
+            bad = {"Authorization": "Bearer wrong"}
+            for _ in range(10):
+                assert (await client.get("/api/status", headers=bad)).status == 401
+            assert (await client.get("/api/status", headers=bad)).status == 429
+
+    asyncio.run(scenario())
+
+
+def test_webui_uses_cookie_session():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    assert "localStorage.removeItem('ps5token')" in html
+    assert "localStorage.setItem" not in html
+    assert "Bearer" not in html and "/ws?token" not in html
+    assert 'id="signin-form"' in html and "/api/login" in html and "/api/logout" in html
+
+
+# --------------------------------------------------------------- session health
+def test_unreachable_console_fails_fast_and_status_stays_live():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _fake_service(on=False)
+    device.online = False
+    service.wake_timeout = 30
+
+    async def scenario():
+        for _ in range(4):
+            try:
+                await asyncio.wait_for(service.press("x"), 0.5)
+            except PS5Error as exc:
+                assert "not responding" in str(exc)
+            else:
+                raise AssertionError("press succeeded")
+        status = await asyncio.wait_for(service.status(), 0.5)
+        assert status["reachable"] is False and status["on"] is False
+        assert status["status"] == "unreachable"
+
+    asyncio.run(scenario())
+    assert device.wakeups == 0
+
+
+def test_stale_status_is_cleared_and_dead_session_dropped():
+    import asyncio
+
+    from ps5rmtctl.service import MAX_STATUS_MISSES
+
+    service, device = _fake_service(on=True)
+
+    async def scenario():
+        await service.connect()
+        assert (await service.status())["on"] is True
+        device.online = False
+        for _ in range(MAX_STATUS_MISSES - 1):
+            assert (await service.status())["session_ready"] is True  # one lost packet is fine
+        status = await service.status()
+        assert status["on"] is False and status["session_ready"] is False
+        device.online = True
+        assert (await service.status())["reachable"] is True
+
+    asyncio.run(scenario())
+
+
+def test_hung_connect_times_out_and_frees_the_service():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _fake_service(on=True)
+    service.connect_timeout = 0.05
+
+    async def hang():
+        await asyncio.Event().wait()
+
+    device.connect = hang
+
+    async def scenario():
+        try:
+            await asyncio.wait_for(service.connect(), 1)
+        except PS5Error as exc:
+            assert "Timed out" in str(exc)
+        else:
+            raise AssertionError("connect succeeded")
+        assert not service.linking and device.session is None
+        await asyncio.wait_for(service.status(), 0.5)
+
+    asyncio.run(scenario())
+
+
+def test_library_errors_become_clean_api_errors():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+
+    async def boom():
+        raise ConnectionError("refused by 192.0.2.1")
+
+    device.connect = boom
+
+    async def scenario():
+        async with _client(service) as client:
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            r = await client.post("/api/connect", headers=auth)
+            assert r.status == 502
+            body = await r.json()
+            assert "ConnectionError" in body["error"] and "192.0.2.1" not in body["error"]
+
+            ws = await client.ws_connect("/ws", headers=auth)
+            await ws.send_json({"action": "press", "button": "x"})
+            seen = []
+            while not any("error" in m for m in seen):
+                seen.append(await asyncio.wait_for(ws.receive_json(), 1))
+            await ws.send_json({"action": "nope"})  # socket survived
+            assert "error" in await asyncio.wait_for(ws.receive_json(), 1)
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_status_and_unlink_work_during_a_slow_wake():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _fake_service(on=False)
+
+    async def slow_wait(timeout):
+        await asyncio.sleep(30)
+        return False
+
+    device.wakeup = lambda user=None: None
+    device.async_wait_for_wakeup = slow_wait
+
+    async def scenario():
+        link = asyncio.ensure_future(service.connect())
+        await asyncio.sleep(0.01)
+        status = await asyncio.wait_for(service.status(), 0.2)
+        assert status["linking"] is True
+        try:
+            await asyncio.wait_for(service.press("x"), 0.2)
+        except PS5Error as exc:
+            assert "linking" in str(exc).lower()
+        else:
+            raise AssertionError("input accepted during link")
+        await asyncio.wait_for(service.disconnect(), 0.2)
+        results = await asyncio.gather(link, return_exceptions=True)
+        assert isinstance(results[0], PS5Error)
+        assert not service.linking
+
+    asyncio.run(scenario())
+
+
+async def _next_with(ws, key):
+    while True:
+        message = await asyncio_wait(ws.receive_json())
+        if key in message:
+            return message
+
+
+def asyncio_wait(awaitable):
+    import asyncio
+
+    return asyncio.wait_for(awaitable, 1)
+
+
+async def _settle(device, count):
+    import asyncio
+
+    for _ in range(200):
+        if len(device.controller.calls) >= count:
+            return
+        await asyncio.sleep(0.005)
+
+
+def test_ws_input_during_link_is_not_replayed_in_a_burst():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    gate = asyncio.Event
+    opened = {}
+
+    async def slow_connect():
+        await opened["event"].wait()
+        return True
+
+    device.connect = slow_connect
+
+    async def scenario():
+        opened["event"] = gate()
+        async with _client(service) as client:
+            ws = await client.ws_connect("/ws", headers={"Authorization": f"Bearer {GOOD_TOKEN}"})
+            await ws.send_json({"action": "press", "button": "down"})
+            await _next_with(ws, "linking")
+            # d-pad auto-repeat plus another button while the link is pending
+            for _ in range(10):
+                await ws.send_json({"action": "release", "button": "down"})
+                await ws.send_json({"action": "press", "button": "down"})
+            await ws.send_json({"action": "press", "button": "x"})
+            await _next_with(ws, "error")
+            await ws.send_json({"action": "release", "button": "down"})
+            await asyncio.sleep(0.02)
+            opened["event"].set()
+            await _next_with(ws, "linked")
+            await _settle(device, 1)
+            await asyncio.sleep(0.02)
+            await ws.close()
+
+    asyncio.run(scenario())
+    # Exactly one tap of the first button; nothing else reached the console.
+    assert device.controller.calls[0] == ("DOWN", "tap")
+    assert not [c for c in device.controller.calls[1:] if c[1] in ("press", "tap")]
+
+
+def test_ws_invalid_input_while_unlinked_does_not_jam_the_gate():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+
+    async def scenario():
+        async with _client(service) as client:
+            ws = await client.ws_connect("/ws", headers={"Authorization": f"Bearer {GOOD_TOKEN}"})
+            await ws.send_json({"action": "tap", "buttons": ["nope"]})
+            assert "error" in await _next_with(ws, "error")
+            await ws.send_json({"action": "press", "button": "x"})
+            await _next_with(ws, "linked")
+            await _settle(device, 1)
+            assert device.controller.calls == [("CROSS", "press")]
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_ws_held_press_survives_link():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    opened = {}
+
+    async def slow_connect():
+        await opened["event"].wait()
+        return True
+
+    device.connect = slow_connect
+
+    async def scenario():
+        opened["event"] = asyncio.Event()
+        async with _client(service) as client:
+            ws = await client.ws_connect("/ws", headers={"Authorization": f"Bearer {GOOD_TOKEN}"})
+            await ws.send_json({"action": "press", "button": "r2"})
+            await _next_with(ws, "linking")
+            opened["event"].set()
+            await _next_with(ws, "linked")
+            await _settle(device, 1)
+            assert device.controller.calls == [("R2", "press")]
+            await ws.send_json({"action": "release", "button": "r2"})
+            await _settle(device, 2)
+            assert device.controller.calls[-1] == ("R2", "release")
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_disconnect_releases_only_that_clients_input():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+
+    async def scenario():
+        await service.connect()
+        phone, desktop = object(), object()
+        await service.press("r2", owner=desktop)
+        await service.press("l2", owner=phone)
+        await service.press("r1", owner=phone)
+        await service.press("r1", owner=desktop)
+        await service.stick("left", 1, 0, owner=desktop)
+        await service.stick("right", 0, 1, owner=phone)
+        device.controller.calls.clear()
+        last_activity = service._last_activity
+        await service.release_owner(phone)
+        calls = device.controller.calls
+        assert ("L2", "release") in calls and ("stick", "right", (0.0, 0.0)) in calls
+        assert ("R2", "release") not in calls and ("R1", "release") not in calls
+        assert ("stick", "left", (0.0, 0.0)) not in calls
+        calls.clear()
+        service._last_activity = last_activity
+        await service.release_owner(object())  # holds nothing: no-op, no idle reset
+        assert not calls and service._last_activity == last_activity
+
+    asyncio.run(scenario())
+
+
+def test_idle_watcher_spares_held_input():
+    import asyncio
+
+    service, _ = _fake_service(on=True)
+    service.idle_timeout = 0.01
+
+    async def scenario():
+        await service.connect()
+        owner = object()
+        await service.press("r2", owner=owner)
+        await asyncio.sleep(0.02)
+        await service._release_if_idle()
+        assert service.session_ready
+        await service.release("r2", owner=owner)
+        await asyncio.sleep(0.02)
+        await service._release_if_idle()
+        assert not service.session_ready
+
+    asyncio.run(scenario())
+
+
+def test_shutdown_closes_open_websockets_promptly():
+    import asyncio
+
+    from aiohttp.test_utils import TestServer
+
+    from ps5rmtctl.server import build_app
+
+    service, _ = _fake_service(on=True)
+
+    async def scenario():
+        import aiohttp
+
+        server = TestServer(build_app(service, GOOD_TOKEN))
+        await server.start_server()
+        async with aiohttp.ClientSession() as http:
+            ws = await http.ws_connect(
+                server.make_url("/ws"), headers={"Authorization": f"Bearer {GOOD_TOKEN}"}
+            )
+            await asyncio.wait_for(server.close(), 3)
+            message = await asyncio.wait_for(ws.receive(), 1)
+            assert message.type.name in ("CLOSE", "CLOSING", "CLOSED")
+
+    asyncio.run(scenario())
+
+
+def test_huge_numbers_are_bad_requests():
+    import asyncio
+
+    huge = "1" + "0" * 400
+
+    async def scenario():
+        async with _client() as client:
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            for path, body in (
+                ("/api/hold", f'{{"button":"x","duration":{huge}}}'),
+                ("/api/tap", f'{{"button":"x","delay":{huge}}}'),
+                ("/api/tap", "[" * 200000),
+            ):
+                r = await client.post(path, data=body, headers=auth)
+                assert r.status == 400, path
+            ok = await client.post(
+                "/api/stick", data=f'{{"stick":"left","x":{huge},"y":0}}', headers=auth
+            )
+            assert ok.status == 200
+            ws = await client.ws_connect("/ws", headers=auth)
+            await ws.send_str(f'{{"action":"hold","button":"x","duration":{huge}}}')
+            assert "error" in await asyncio.wait_for(ws.receive_json(), 1)
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_sync_status_with_running_app_outside_a_loop():
+    import asyncio
+
+    from ps5rmtctl.core import PS5
+
+    class Device:
+        def get_status(self):
+            async def lookup():
+                await asyncio.sleep(30)
+
+            # What the library does when an app is running.
+            asyncio.ensure_future(lookup(), loop=asyncio.get_event_loop())
+            return {"status-code": 200}
+
+    ps5 = PS5.__new__(PS5)
+    ps5.device = Device()
+    assert ps5.refresh() == {"status-code": 200}
+    asyncio.run(asyncio.sleep(0))  # the loop state is left usable
+
+
+def test_remote_parser_escape_sequences():
+    from ps5rmtctl.cli import _parse_remote, _split_remote
+
+    # Unmapped keys no longer quit.
+    for key in (b"\x1b[3~", b"\x1b[H", b"\x1b[F", b"\x1b[5~", b"\x1bOP", b"\x1b[15~"):
+        assert list(_parse_remote(key)) == [], key
+    assert list(_parse_remote(b"\x1b[3~\x1b[A")) == ["UP"]
+    assert list(_parse_remote(b"\x1b")) == ["QUIT"]  # a real Esc press
+    # An arrow key split across two reads is held back, then completed.
+    actions, leftover = _split_remote(b"z\x1b")
+    assert actions == ["CROSS"] and leftover == b"\x1b"
+    assert _split_remote(leftover + b"[A") == (["UP"], b"")
+    actions, leftover = _split_remote(b"\x1b[")
+    assert actions == [] and _split_remote(leftover + b"B") == (["DOWN"], b"")
 
 
 def _run():

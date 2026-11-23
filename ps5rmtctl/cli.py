@@ -9,6 +9,7 @@ import sys
 from typing import List, Optional
 
 from . import config
+from .auth import TOKEN_HINT, TrustedProxies, token_problem
 from .buttons import ALIASES, CANONICAL, UnknownButton, resolve
 from .core import PS5, PS5Error
 
@@ -231,7 +232,10 @@ def _resolve_token(args) -> str:
     """Token precedence: --token > env > config; generate + persist if absent."""
     token = getattr(args, "token", None) or os.environ.get("PS5RMTCTL_TOKEN") or config.get_default("token")
     if token == _PLACEHOLDER_TOKEN:
-        raise PS5Error("PS5RMTCTL_TOKEN is still the .env.example placeholder. Set a random value.")
+        raise PS5Error(
+            "PS5RMTCTL_TOKEN is still the .env.example placeholder. "
+            f"Generate one with:  {TOKEN_HINT}"
+        )
     if not token:
         import secrets
 
@@ -241,6 +245,9 @@ def _resolve_token(args) -> str:
         # Only show it on a real terminal, so it never lands in service/container logs.
         if sys.stdout.isatty():
             print(f"  token:  {token}")
+    problem = token_problem(token)
+    if problem:
+        raise PS5Error(problem)
     return token
 
 
@@ -253,12 +260,19 @@ def cmd_serve(args) -> int:
     if not host or not user:
         raise PS5Error("serve needs a host and user. Run `setup` or pass --host/--user.")
     token = _resolve_token(args)
+    spec = args.trusted_proxies
+    if spec is None:
+        spec = os.environ.get("PS5RMTCTL_TRUSTED_PROXIES", "")
+    try:
+        trusted_proxies = TrustedProxies(spec)
+    except ValueError as exc:
+        raise PS5Error(str(exc)) from None
     service = PS5Service(host, user, idle_timeout=args.idle_timeout)
     print(f"PS5 control server  (user '{user}' -> console {host})")
     print(f"  bind:   http://{args.bind}:{args.port}/")
-    print(f"  open:   http://<server-ip>:{args.port}/?token=<token>")
+    print(f"  open:   http://<server-ip>:{args.port}/ and sign in with the API token")
     print("Ctrl-C to stop.\n")
-    serve(service, token, host=args.bind, port=args.port)
+    serve(service, token, host=args.bind, port=args.port, trusted_proxies=trusted_proxies)
     return 0
 
 
@@ -272,7 +286,8 @@ _REMOTE_KEYS = {
     b"h": "PS", b"p": "OPTIONS", b"t": "TOUCHPAD", b"g": "SHARE",
     b"1": "L1", b"2": "L2", b"9": "R1", b"0": "R2",
 }
-_REMOTE_QUIT = {b"q", b"\x03", b"\x1b"}
+_REMOTE_QUIT = {b"q", b"\x03"}
+_ESC_WAIT = 0.05  # seconds to wait for the rest of a split escape sequence
 
 _REMOTE_LEGEND = """\
 Interactive remote — single keypress sends a tap. 'q' or Esc to quit.
@@ -285,25 +300,63 @@ Interactive remote — single keypress sends a tap. 'q' or Esc to quit.
 """
 
 
-def _parse_remote(buf: bytes):
-    """Yield (action) tuples from a raw stdin chunk. action is a button name
-    or the string 'QUIT'."""
+def _escape_length(buf: bytes) -> int:
+    """Length of the terminal escape sequence at the start of ``buf``.
+
+    Returns 1 for a lone ESC and 0 if the sequence is cut off by the chunk end.
+    """
+    if len(buf) == 1:
+        return 0
+    if buf[1:2] == b"O":  # SS3: F1-F4, application-mode arrows
+        return 3 if len(buf) >= 3 else 0
+    if buf[1:2] != b"[":
+        return 1
+    for i in range(2, len(buf)):  # CSI: parameters, then one final byte
+        if 0x40 <= buf[i] <= 0x7e:
+            return i + 1
+    return 0
+
+
+def _split_remote(buf: bytes):
+    """Decode a stdin chunk into ``(actions, leftover)``.
+
+    ``leftover`` is an incomplete escape sequence to prepend to the next chunk.
+    Escape sequences for unmapped keys (Delete, Home, F-keys...) are ignored.
+    """
+    actions: List[str] = []
     i = 0
-    n = len(buf)
-    while i < n:
-        # Try a 3-byte escape sequence first (arrow keys).
-        three = buf[i:i + 3]
-        if three in _REMOTE_KEYS:
-            yield _REMOTE_KEYS[three]
-            i += 3
-            continue
+    while i < len(buf):
+        if buf[i:i + 1] == b"\x1b":
+            length = _escape_length(buf[i:])
+            if length == 0:
+                return actions, buf[i:]
+            if length > 1:
+                sequence = buf[i:i + length]
+                if sequence in _REMOTE_KEYS:
+                    actions.append(_REMOTE_KEYS[sequence])
+                i += length
+                continue
+            actions.append("QUIT")
+            return actions, b""
         one = buf[i:i + 1]
         if one in _REMOTE_QUIT:
-            yield "QUIT"
-            return
+            actions.append("QUIT")
+            return actions, b""
         if one in _REMOTE_KEYS:
-            yield _REMOTE_KEYS[one]
+            actions.append(_REMOTE_KEYS[one])
         i += 1
+    return actions, b""
+
+
+def _parse_remote(buf: bytes):
+    """Yield actions from a complete stdin chunk: a button name or 'QUIT'.
+
+    A trailing incomplete escape sequence counts as a bare Esc press.
+    """
+    actions, leftover = _split_remote(buf)
+    yield from actions
+    if leftover:
+        yield "QUIT"
 
 
 async def _remote(ps5: PS5) -> None:
@@ -332,9 +385,17 @@ async def _remote(ps5: PS5) -> None:
         tty.setcbreak(fd)
         loop.add_reader(fd, _on_readable)
         try:
+            leftover = b""
             while True:
-                chunk = await queue.get()
-                for action in _parse_remote(chunk):
+                try:
+                    # A partial escape sequence gets a moment to complete; if
+                    # nothing follows, it really was the Esc key.
+                    timeout = _ESC_WAIT if leftover else None
+                    chunk = await asyncio.wait_for(queue.get(), timeout)
+                    actions, leftover = _split_remote(leftover + chunk)
+                except asyncio.TimeoutError:
+                    actions, leftover = list(_parse_remote(leftover)), b""
+                for action in actions:
                     if action == "QUIT":
                         print("\nDisconnecting.")
                         return
@@ -400,6 +461,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Interface to bind (default: localhost only; use your Tailscale IP for remote access)")
     sp.add_argument("--port", type=int, default=8645)
     sp.add_argument("--token", help="API token (else env PS5RMTCTL_TOKEN, else config, else generated)")
+    sp.add_argument("--trusted-proxies", default=None,
+                    help="Comma-separated proxy IPs/CIDRs whose X-Forwarded-* headers are trusted "
+                         "(else env PS5RMTCTL_TRUSTED_PROXIES; default: none)")
     sp.add_argument("--idle-timeout", type=float, default=120.0,
                     help="Seconds of inactivity before auto-releasing the session (0 = never)")
     sp.set_defaults(func=cmd_serve)

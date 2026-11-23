@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import List, Optional
 
 from pyremoteplay.device import RPDevice
@@ -35,6 +35,35 @@ class PS5Error(RuntimeError):
     """Raised for control-flow errors talking to the console."""
 
 
+@contextmanager
+def _sync_event_loop():
+    """Give synchronous library calls a current event loop.
+
+    ``RPDevice._set_status`` calls ``asyncio.get_event_loop()`` and schedules a
+    store lookup whenever an app is running. Python 3.14 raises there if no loop
+    is set. The lookup is only cosmetic, so it is cancelled afterwards.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        yield  # already inside a loop: the library call just works
+        return
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        yield
+    finally:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        asyncio.set_event_loop(None)
+        loop.close()
+
+
 class PS5:
     """A single PS5 console reachable on the LAN.
 
@@ -51,7 +80,8 @@ class PS5:
     # ------------------------------------------------------------------ status
     def refresh(self) -> dict:
         """Poll console status over DDP. Returns the raw status dict (or {})."""
-        return self.device.get_status() or {}
+        with _sync_event_loop():
+            return self.device.get_status() or {}
 
     @property
     def is_on(self) -> bool:
@@ -70,7 +100,7 @@ class PS5:
     @property
     def registered_users(self) -> List[str]:
         """PSN users that have been registered against *this* console."""
-        self.device.get_status()  # populates mac address used as the key
+        self.refresh()  # populates mac address used as the key
         return self.device.get_users()
 
     # ------------------------------------------------------------ registration
@@ -134,7 +164,8 @@ class PS5:
         if not self.user:
             raise PS5Error("A registered user is required to wake the console.")
         self.device.wakeup(user=self.user)
-        return self.device.wait_for_wakeup(timeout)
+        with _sync_event_loop():
+            return self.device.wait_for_wakeup(timeout)
 
     # ---------------------------------------------------------------- sessions
     @asynccontextmanager

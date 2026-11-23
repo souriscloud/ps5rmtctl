@@ -6,6 +6,10 @@ single packet with no per-press handshake. It transparently re-establishes the
 session if the console slept or the network blipped (``ensure_connected``), and
 serializes all input through an asyncio lock.
 
+Waking and linking can take a minute, so they run as one shared background task
+outside that lock. Status, Unlink and shutdown stay responsive meanwhile, and
+input that arrives during a link is refused rather than queued and replayed.
+
 Everything runs on a single asyncio event loop (the daemon's) — the Remote Play
 session is created with that loop, so there is no cross-thread access.
 """
@@ -13,19 +17,45 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Iterable, List, Optional
+from contextlib import contextmanager
+from typing import Dict, Iterable, List, Optional, Set
 
-from .buttons import CANONICAL, resolve
+from .buttons import resolve
 from .core import PS5, PS5Error
 
 _LOGGER = logging.getLogger(__name__)
+
+# Bounds on library calls that have no timeout of their own.
+STATUS_TIMEOUT = 5.0
+CONNECT_TIMEOUT = 20.0
+# Consecutive unanswered status polls before the console counts as gone. One
+# lost UDP packet must not drop a working session.
+MAX_STATUS_MISSES = 3
+
+_LIBRARY_ERRORS = (OSError, RuntimeError, ValueError, KeyError)
+
+
+class ConsoleBusy(PS5Error):
+    """The console is still waking or linking; the input was not sent."""
+
+
+@contextmanager
+def _library_errors(doing: str):
+    """Turn pyremoteplay/network exceptions into a clean :class:`PS5Error`."""
+    try:
+        yield
+    except PS5Error:
+        raise
+    except _LIBRARY_ERRORS as exc:
+        _LOGGER.warning("Failed to %s: %s: %s", doing, type(exc).__name__, exc)
+        raise PS5Error(f"Could not {doing} ({type(exc).__name__}).") from exc
 
 
 def clamp_unit(value) -> float:
     """Coerce ``value`` to a float in [-1.0, 1.0]; non-numeric/NaN -> 0.0."""
     try:
         v = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     if v != v:  # NaN
         return 0.0
@@ -43,25 +73,29 @@ class PS5Service:
         wake_timeout: float = 60.0,
         session_timeout: float = 7.0,
         idle_timeout: float = 120.0,
+        connect_timeout: float = CONNECT_TIMEOUT,
+        status_timeout: float = STATUS_TIMEOUT,
     ):
         self.ps5 = PS5(host, user)
         self.host = host
         self.user = user
         self.wake_timeout = wake_timeout
         self.session_timeout = session_timeout
+        self.connect_timeout = connect_timeout
+        self.status_timeout = status_timeout
         # Seconds of inactivity after which the session is auto-released so it
         # doesn't block other Remote Play clients. 0 disables auto-release.
         self.idle_timeout = idle_timeout
         self._last_activity = 0.0
-        # Created lazily so the Lock binds to the running loop (matters on 3.9,
-        # where asyncio.Lock() binds at construction time, not first await).
-        self._lock_obj: Optional[asyncio.Lock] = None
-
-    @property
-    def _lock(self) -> asyncio.Lock:
-        if self._lock_obj is None:
-            self._lock_obj = asyncio.Lock()
-        return self._lock_obj
+        self._lock = asyncio.Lock()
+        self._status_lock = asyncio.Lock()
+        self._bringup: Optional[asyncio.Future] = None
+        self._answered = False
+        self._status_misses = 0
+        # Who is holding what. ``None`` is a REST caller; WebSocket clients pass
+        # an owner so one client's disconnect never lets go of another's input.
+        self._held: Dict[str, Set[object]] = {}
+        self._stick_owner: Dict[str, object] = {}
 
     @property
     def device(self):
@@ -71,12 +105,83 @@ class PS5Service:
     def controller(self):
         return self.device.controller
 
+    @property
+    def session_ready(self) -> bool:
+        return self._is_ready()
+
+    @property
+    def linking(self) -> bool:
+        """True while a wake or link is in progress."""
+        return self._active_bringup() is not None
+
+    @property
+    def reachable(self) -> bool:
+        return self._answered and self._status_misses < MAX_STATUS_MISSES
+
     def _is_ready(self) -> bool:
         sess = self.device.session
         return sess is not None and sess.is_ready
 
     def _touch(self) -> None:
         self._last_activity = asyncio.get_running_loop().time()
+
+    def _forget_inputs(self) -> None:
+        self._held.clear()
+        self._stick_owner.clear()
+
+    def _drop_session(self) -> None:
+        self.device.disconnect()
+        self._forget_inputs()
+
+    # ------------------------------------------------------------------ status
+    async def _poll_status(self) -> dict:
+        """Ask the console for its status; ``{}`` means it did not answer."""
+        async with self._status_lock:
+            try:
+                status = await asyncio.wait_for(
+                    self.device.async_get_status(), self.status_timeout
+                )
+            except _LIBRARY_ERRORS as exc:  # includes TimeoutError
+                _LOGGER.debug("Status poll failed: %s", exc)
+                status = {}
+        if status:
+            self._answered = True
+            self._status_misses = 0
+        else:
+            self._status_misses += 1
+        return status or {}
+
+    def _unreachable_error(self) -> PS5Error:
+        return PS5Error("Console is not responding. Is it plugged in and on the network?")
+
+    # ---------------------------------------------------------- wake / link task
+    def _active_bringup(self) -> Optional[asyncio.Future]:
+        task = self._bringup
+        return task if task is not None and not task.done() else None
+
+    def _start_bringup(self, coro) -> asyncio.Future:
+        task = asyncio.ensure_future(coro)
+        # Mark any failure as retrieved even if every waiter has gone away.
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        self._bringup = task
+        return task
+
+    async def _join(self, task: asyncio.Future) -> None:
+        """Wait for the shared task without letting our own cancellation kill it."""
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if task.cancelled() and not (current and current.cancelling()):
+                raise PS5Error("Linking was cancelled.") from None
+            raise
+
+    async def abort_link(self) -> None:
+        """Cancel an in-progress wake/link, if any."""
+        task = self._active_bringup()
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
     async def _wake(self) -> None:
         if self.device.is_on:
@@ -86,81 +191,136 @@ class PS5Service:
         if not await self.device.async_wait_for_wakeup(self.wake_timeout):
             raise PS5Error("Timed out waiting for the console to wake.")
 
+    async def _wake_flow(self) -> None:
+        with _library_errors("wake the console"):
+            if not await self._poll_status():
+                raise self._unreachable_error()
+            await self._wake()
+            await self._poll_status()
+
+    async def _link_flow(self, wake: bool) -> None:
+        try:
+            with _library_errors("link to the console"):
+                # Drop any dead session and refresh status (also populates the
+                # MAC used as the per-console key for create_session / wakeup).
+                self._drop_session()
+                # An unanswered poll leaves the library's last status in place,
+                # so is_on can't be trusted here. Fail now instead of waiting.
+                if not await self._poll_status():
+                    raise self._unreachable_error()
+                if not self.device.is_on:
+                    if not wake:
+                        raise PS5Error("Console is off and wake is disabled.")
+                    await self._wake()
+                    await self._poll_status()
+
+                loop = asyncio.get_running_loop()
+                sess = self.device.create_session(self.user, loop=loop, receiver=None)
+                if sess is None:
+                    raise PS5Error(
+                        f"Could not create session. Is user '{self.user}' registered with this console?"
+                    )
+                # The library's start() can wait forever if the console drops
+                # the connection mid-handshake.
+                try:
+                    started = await asyncio.wait_for(self.device.connect(), self.connect_timeout)
+                except TimeoutError:
+                    raise PS5Error("Timed out connecting to the console.") from None
+                if not started:
+                    err = getattr(self.device.session, "error", "unknown error")
+                    raise PS5Error(f"Session failed to start: {err}")
+                if not await self.device.async_wait_for_session(self.session_timeout):
+                    raise PS5Error("Timed out waiting for the session to become ready.")
+        except BaseException:
+            self.device.disconnect()
+            raise
+        _LOGGER.info("Warm session ready: %s as %s", self.host, self.user)
+
     async def ensure_connected(self, *, wake: bool = True) -> None:
-        """(Re)establish the warm session if it isn't ready. Holds no lock itself."""
+        """(Re)establish the warm session, joining any wake/link already running."""
         if self._is_ready():
             return
-        # Drop any dead session and refresh status (also populates the MAC used
-        # as the per-console key for create_session / wakeup).
-        self.device.disconnect()
-        await self.device.async_get_status()
-        if not self.device.is_on:
-            if not wake:
-                raise PS5Error("Console is off and wake is disabled.")
-            await self._wake()
-            await self.device.async_get_status()
+        task = self._active_bringup()
+        if task is not None:
+            await self._join(task)
+            if self._is_ready():
+                return
+        task = self._active_bringup() or self._start_bringup(self._link_flow(wake))
+        await self._join(task)
 
-        loop = asyncio.get_running_loop()
-        sess = self.device.create_session(self.user, loop=loop, receiver=None)
-        if sess is None:
-            raise PS5Error(
-                f"Could not create session. Is user '{self.user}' registered with this console?"
-            )
-        if not await self.device.connect():
-            err = getattr(self.device.session, "error", "unknown error")
-            self.device.disconnect()
-            raise PS5Error(f"Session failed to start: {err}")
-        if not await self.device.async_wait_for_session(self.session_timeout):
-            self.device.disconnect()
-            raise PS5Error("Timed out waiting for the session to become ready.")
-        _LOGGER.info("Warm session ready: %s as %s", self.host, self.user)
+    async def _ready_for_input(self) -> None:
+        if self._is_ready():
+            return
+        if self.linking:
+            raise ConsoleBusy("Still linking to the console; input ignored.")
+        await self.ensure_connected()
 
     # ------------------------------------------------------- lifecycle (on-demand)
     async def connect(self) -> dict:
         """Explicitly establish the session (waking the console if needed)."""
-        async with self._lock:
-            await self.ensure_connected()
-            self._touch()
-            return self._status_locked()
+        await self.ensure_connected()
+        self._touch()
+        return self._status_locked()
 
     async def disconnect(self) -> dict:
         """Release the session immediately so other Remote Play clients can connect."""
+        await self.abort_link()
         async with self._lock:
-            self.device.disconnect()
+            self._drop_session()
             _LOGGER.info("Session released on request")
             return self._status_locked()
 
     # ----------------------------------------------------------------- actions
     async def tap(self, names: Iterable[str], *, delay: float = 0.1, gap: float = 0.08) -> List[str]:
         buttons = [resolve(n) for n in names]
+        await self._ready_for_input()
         async with self._lock:
-            await self.ensure_connected()
-            for i, button in enumerate(buttons):
-                await self.controller.async_button(button, "tap", delay=delay)
-                if gap and i < len(buttons) - 1:
-                    await asyncio.sleep(gap)
+            self._require_session()
+            with _library_errors("send input"):
+                for i, button in enumerate(buttons):
+                    await self.controller.async_button(button, "tap", delay=delay)
+                    if gap and i < len(buttons) - 1:
+                        await asyncio.sleep(gap)
             self._touch()
         return buttons
 
-    async def press(self, name: str) -> str:
+    def _require_session(self) -> None:
+        if not self._is_ready():
+            raise PS5Error("The session dropped; input was not sent.")
+
+    async def press(self, name: str, *, owner: object = None) -> str:
         button = resolve(name)
+        await self._ready_for_input()
         async with self._lock:
-            await self.ensure_connected()
-            await self.controller.async_button(button, "press")
+            self._require_session()
+            with _library_errors("send input"):
+                await self.controller.async_button(button, "press")
+            self._held.setdefault(button, set()).add(owner)
             self._touch()
         return button
 
-    async def release(self, name: str) -> str:
+    async def release(self, name: str, *, owner: object = None) -> str:
+        """Let go of a button. A WebSocket owner only drops its own hold."""
         button = resolve(name)
         async with self._lock:
             # Nothing can be held without a session, so never link/wake to release.
             if not self._is_ready():
+                self._held.pop(button, None)
                 return button
-            await self.controller.async_button(button, "release")
+            owners = self._held.get(button, set())
+            if owner is None:
+                owners.clear()
+            else:
+                owners.discard(owner)
+            if owners:
+                return button  # another client is still holding it
+            self._held.pop(button, None)
+            with _library_errors("send input"):
+                await self.controller.async_button(button, "release")
             self._touch()
         return button
 
-    async def stick(self, side: str, x, y) -> dict:
+    async def stick(self, side: str, x, y, *, owner: object = None) -> dict:
         """Set an analog stick position. ``x``/``y`` in [-1, 1] (auto-clamped).
 
         x: left -1 .. right +1; y: up -1 .. down +1. The value persists on the
@@ -171,44 +331,67 @@ class PS5Service:
         if side not in ("left", "right"):
             raise PS5Error(f"Invalid stick {side!r}: expected 'left' or 'right'.")
         x, y = clamp_unit(x), clamp_unit(y)
+        centered = x == 0.0 and y == 0.0
+        # Centering is a no-op without a session; never link/wake just for it.
+        if centered and not self._is_ready():
+            self._stick_owner.pop(side, None)
+            return {"stick": side, "x": x, "y": y}
+        await self._ready_for_input()
         async with self._lock:
-            # Centering is a no-op without a session; never link/wake just for it.
-            if x == 0.0 and y == 0.0 and not self._is_ready():
-                return {"stick": side, "x": x, "y": y}
-            await self.ensure_connected()
-            self.controller.stick(side, point=(x, y))
-            self.controller.update_sticks()
+            self._require_session()
+            with _library_errors("send input"):
+                self.controller.stick(side, point=(x, y))
+                self.controller.update_sticks()
+            if centered:
+                self._stick_owner.pop(side, None)
+            else:
+                self._stick_owner[side] = owner
             self._touch()
         return {"stick": side, "x": x, "y": y}
 
-    async def release_all(self) -> None:
-        """Release every button and recenter both sticks.
+    async def release_owner(self, owner: object) -> None:
+        """Release what ``owner`` holds, leaving other clients' inputs alone.
 
         Called when a client disconnects so anything held at the moment the
         socket dropped doesn't stay stuck down on the console.
         """
         async with self._lock:
-            if not self._is_ready():
+            buttons = []
+            for button, owners in list(self._held.items()):
+                if owner in owners:
+                    owners.discard(owner)
+                    if not owners:
+                        del self._held[button]
+                        buttons.append(button)
+            sticks = [side for side, who in self._stick_owner.items() if who is owner]
+            for side in sticks:
+                del self._stick_owner[side]
+            if not self._is_ready() or not (buttons or sticks):
                 return
-            for button in CANONICAL:
-                await self.controller.async_button(button, "release")
-            self.controller.stick("left", point=(0.0, 0.0))
-            self.controller.stick("right", point=(0.0, 0.0))
-            self.controller.update_sticks()
+            with _library_errors("release input"):
+                for button in buttons:
+                    await self.controller.async_button(button, "release")
+                for side in sticks:
+                    self.controller.stick(side, point=(0.0, 0.0))
+                if sticks:
+                    self.controller.update_sticks()
             self._touch()
 
-    async def hold(self, name: str, duration: float = 1.0) -> str:
-        button = resolve(name)
-        async with self._lock:
-            await self.ensure_connected()
-            await self.controller.async_button(button, "press")
-            self._touch()
+    async def hold(self, name: str, duration: float = 1.0, *, owner: object = None) -> str:
+        button = await self.press(name, owner=owner)
         # Sleep outside the lock so Unlink and other input still work mid-hold.
         try:
             await asyncio.sleep(duration)
         finally:
-            await self.release(button)
+            await self.release(button, owner=owner)
         return button
+
+    def _client_is_holding(self) -> bool:
+        # REST presses are excluded: a caller that never releases must not be
+        # able to keep the console's only session open forever.
+        return any(o is not None for owners in self._held.values() for o in owners) or any(
+            o is not None for o in self._stick_owner.values()
+        )
 
     async def run_idle_watcher(self) -> None:
         """Background task: release the session after `idle_timeout` of inactivity."""
@@ -217,41 +400,53 @@ class PS5Service:
         try:
             while True:
                 await asyncio.sleep(min(self.idle_timeout, 15.0))
-                if not self._is_ready():
-                    continue
-                idle = asyncio.get_running_loop().time() - self._last_activity
-                if idle < self.idle_timeout:
-                    continue
-                async with self._lock:
-                    idle = asyncio.get_running_loop().time() - self._last_activity
-                    if self._is_ready() and idle >= self.idle_timeout:
-                        self.device.disconnect()
-                        _LOGGER.info("Released idle session after %.0fs", idle)
+                await self._release_if_idle()
         except asyncio.CancelledError:
             pass
 
-    async def wake(self) -> dict:
+    async def _release_if_idle(self) -> None:
+        if not self._is_ready() or self._client_is_holding():
+            return
+        idle = asyncio.get_running_loop().time() - self._last_activity
+        if idle < self.idle_timeout:
+            return
         async with self._lock:
-            await self.device.async_get_status()
-            await self._wake()
-            return self._status_locked()
+            idle = asyncio.get_running_loop().time() - self._last_activity
+            if self._is_ready() and not self._client_is_holding() and idle >= self.idle_timeout:
+                self._drop_session()
+                _LOGGER.info("Released idle session after %.0fs", idle)
+
+    async def wake(self) -> dict:
+        task = self._active_bringup()
+        await self._join(task if task is not None else self._start_bringup(self._wake_flow()))
+        return self._status_locked()
 
     async def status(self) -> dict:
-        async with self._lock:
-            await self.device.async_get_status()
-            return self._status_locked()
+        # Don't poll during a wake/link: that flow is already polling.
+        if not self.linking:
+            await self._poll_status()
+            if not self.reachable and self._is_ready():
+                async with self._lock:
+                    if not self.reachable and self._is_ready():
+                        self._drop_session()
+                        _LOGGER.warning("Console stopped responding; dropped the session")
+        return self._status_locked()
 
     def _status_locked(self) -> dict:
+        reachable = self.reachable
         return {
             "host": self.host,
             "user": self.user,
-            "on": self.device.is_on,
-            "status": self.device.status_name,
-            "app": self.device.app_name,
+            "reachable": reachable,
+            "linking": self.linking,
+            "on": reachable and self.device.is_on,
+            "status": self.device.status_name if reachable else "unreachable",
+            "app": self.device.app_name if reachable else None,
             "session_ready": self._is_ready(),
         }
 
     async def close(self) -> None:
+        await self.abort_link()
         async with self._lock:
-            self.device.disconnect()
+            self._drop_session()
             _LOGGER.info("Service closed; session disconnected")

@@ -2,8 +2,8 @@
 
 Single self-contained HTML page: no build step, no external assets. Talks to the
 daemon over a WebSocket using press/release pairs so buttons feel like a real
-controller (hold to repeat-scroll, quick tap to select). The token is taken from
-the ``?token=`` query the first time and cached in localStorage.
+controller (hold to repeat-scroll, quick tap to select). Sign-in sets an HttpOnly
+cookie, so the page itself never stores the API token.
 """
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -157,6 +157,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     border:1px solid var(--glass-brd); }
   @media (hover:hover) and (pointer:fine) { .hint { display:block; } }
 
+  #signin { position:fixed; inset:0; z-index:10; display:none; align-items:center;
+    justify-content:center; padding:20px; background:var(--bg0); }
+  #signin.show { display:flex; }
+  #signin form { width:100%; max-width:340px; display:flex; flex-direction:column; gap:12px; }
+  #signin h1 { margin:0; font-size:20px; }
+  #signin p { margin:0; color:var(--muted); font-size:13.5px; line-height:1.4; }
+  #signin input { width:100%; padding:13px 14px; border-radius:14px; font-size:16px;
+    color:var(--txt); background:var(--glass); border:1px solid var(--glass-brd);
+    -webkit-user-select:text; user-select:text; }
+  #signin-error { color:var(--bad); min-height:1.2em; }
+
   #feedback { pointer-events:none; line-height:1; transform:scale(.6); opacity:0;
     font-size:clamp(46px,15vw,82px); font-weight:800; color:#fff;
     text-shadow:0 6px 40px rgba(59,130,246,.65), 0 2px 10px rgba(0,0,0,.6);
@@ -174,6 +185,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="actions">
     <button class="sys" id="link">Link</button>
     <button class="sys" id="wake">Wake</button>
+    <button class="sys" id="logout">Sign out</button>
   </div>
 
   <div class="controls">
@@ -225,19 +237,28 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<div id="signin">
+  <form id="signin-form">
+    <h1>PS5 Remote</h1>
+    <p>Enter the API token to sign in. This device stays signed in.</p>
+    <input type="text" name="username" value="ps5rmtctl" autocomplete="username" hidden>
+    <input id="signin-token" type="password" name="password" placeholder="API token"
+      autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+    <button class="sys" id="signin-submit" type="submit">Sign in</button>
+    <p id="signin-error" role="alert"></p>
+  </form>
+</div>
+
 <script>
 (function () {
-  // --- token handling ---
-  const params = new URLSearchParams(location.search);
-  let token = params.get('token');
-  if (token) { localStorage.setItem('ps5token', token); history.replaceState({}, '', location.pathname); }
-  else { token = localStorage.getItem('ps5token') || ''; }
+  // Earlier versions cached the raw token here. Sign-in is a cookie now.
+  try { localStorage.removeItem('ps5token'); } catch (_) {}
 
   const dot = document.getElementById('dot');
   const stat = document.getElementById('stat');
   const linkBtn = document.getElementById('link');
   const fb = document.getElementById('feedback');
-  let linked = false, busy = false, fbTimer;
+  let linked = false, busy = false, signedOut = false, fbTimer;
 
   // Prettier glyphs for the center flash.
   const GLYPH = { CROSS:'✕', CIRCLE:'○', SQUARE:'□', TRIANGLE:'△',
@@ -253,20 +274,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
   let ws = null, reconnectTimer = null, pollTimer = null;
   function wsUrl() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-    return `${proto}://${location.host}/ws?token=${encodeURIComponent(token)}`;
+    return `${proto}://${location.host}/ws`;
   }
   function connect() {
+    if (signedOut) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;  // already connecting/open
     ws = new WebSocket(wsUrl());
     ws.onopen = () => { stat.textContent = 'connected'; refreshStatus(); };
     ws.onclose = () => {
       dot.className = '';
+      if (signedOut) return;
       if (document.hidden) { stat.textContent = 'paused'; return; }  // we dropped it on purpose
       stat.textContent = 'reconnecting…'; releaseAll(); scheduleReconnect();
       refreshStatus();   // surfaces a rejected token instead of "reconnecting" forever
     };
     ws.onerror = () => { try { ws.close(); } catch (_) {} };
-    ws.onmessage = (e) => { try { const m = JSON.parse(e.data); if (m.error) stat.textContent = '⚠ ' + m.error; } catch(_){} };
+    ws.onmessage = (e) => { try {
+      const m = JSON.parse(e.data);
+      if (m.error) stat.textContent = '⚠ ' + m.error;
+      else if (m.linking && !busy) stat.textContent = 'linking…';
+      else if (m.linked) refreshStatus();
+    } catch(_){} };
   }
   function scheduleReconnect() { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 1200); }
   function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
@@ -274,16 +302,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // --- status polling ---
   async function refreshStatus() {
     try {
-      const r = await fetch('/api/status', { headers: { 'Authorization': 'Bearer ' + token } });
-      if (r.status === 401) { stat.textContent = '⚠ bad/no token'; return; }
+      const r = await fetch('/api/status');
+      if (r.status === 401) { showSignIn(); return; }
       const s = await r.json();
       linked = !!s.session_ready;
       dot.className = s.on ? 'on' : 'off';
       if (!busy) {                          // don't clobber the in-flight state
         linkBtn.textContent = linked ? 'Unlink' : 'Link';
         linkBtn.classList.toggle('linked', linked);
-        const base = s.on ? (s.app ? s.app : (s.status || 'on')) : 'rest mode';
-        stat.textContent = base + (s.on ? (linked ? ' · linked' : ' · idle') : '');
+        if (s.linking) stat.textContent = 'linking…';
+        else if (s.reachable === false) stat.textContent = 'console unreachable';
+        else {
+          const base = s.on ? (s.app ? s.app : (s.status || 'on')) : 'rest mode';
+          stat.textContent = base + (s.on ? (linked ? ' · linked' : ' · idle') : '');
+        }
       }
     } catch (_) {}
   }
@@ -299,8 +331,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   function startPolling() { if (!pollTimer) pollTimer = setInterval(poll, 5000); }
   function stopPolling() { clearInterval(pollTimer); pollTimer = null; }
-  function goOnline() { clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling(); }
+  function goOnline() { if (signedOut) return; clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling(); }
   function goOffline() {
+    if (signedOut) return;
     releaseAll();                 // release held inputs while the socket is still open
     stopPolling();
     clearTimeout(reconnectTimer);
@@ -419,6 +452,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   const held = new Set();
   const btnEl = (name) => document.querySelector('.btn[data-btn="' + name + '"]');
   window.addEventListener('keydown', (e) => {
+    if (signedOut) return;              // typing in the sign-in form
     const sk = STICK_KEYS[e.key.toLowerCase()];
     if (sk) {
       e.preventDefault();
@@ -438,6 +472,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     startRepeat(b);
   });
   window.addEventListener('keyup', (e) => {
+    if (signedOut) return;
     const stickKey = e.key.toLowerCase();
     const sk = STICK_KEYS[stickKey];
     if (sk) {
@@ -456,7 +491,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   // POST a control endpoint and return the parsed JSON (throws on HTTP/app error).
   async function api(path) {
-    const r = await fetch(path, { method: 'POST', headers: { 'Authorization': 'Bearer ' + token } });
+    const r = await fetch(path, { method: 'POST' });
+    if (r.status === 401) { showSignIn(); throw new Error('signed out'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
@@ -492,6 +528,57 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   }
   linkBtn.addEventListener('click', () => setLink(!linked));
+
+  // --- sign-in ---
+  const signin = document.getElementById('signin');
+  const signinToken = document.getElementById('signin-token');
+  const signinError = document.getElementById('signin-error');
+  const signinSubmit = document.getElementById('signin-submit');
+  function showSignIn() {
+    if (signedOut) return;
+    releaseAll();
+    signedOut = true;
+    stopPolling();
+    clearTimeout(reconnectTimer);
+    if (ws) { try { ws.close(); } catch (_) {} }
+    dot.className = '';
+    stat.textContent = 'signed out';
+    signin.classList.add('show');
+    signinToken.focus();
+  }
+  document.getElementById('signin-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    signinSubmit.disabled = true;
+    signinError.textContent = '';
+    try {
+      const r = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: signinToken.value }),
+      });
+      if (r.ok) {
+        signinToken.value = '';
+        signedOut = false;
+        signin.classList.remove('show');
+        goOnline();
+      } else if (r.status === 429) {
+        const wait = parseInt(r.headers.get('Retry-After'), 10);
+        signinError.textContent = 'Too many attempts. Try again in ' +
+          (wait > 60 ? Math.ceil(wait / 60) + ' min.' : (wait || 60) + ' s.');
+      } else {
+        signinError.textContent = r.status === 401 ? 'That token is not valid.' : 'Sign-in failed (HTTP ' + r.status + ').';
+      }
+    } catch (_) {
+      signinError.textContent = 'Cannot reach the server.';
+    } finally {
+      signinSubmit.disabled = false;
+    }
+  });
+  document.getElementById('logout').addEventListener('click', async () => {
+    releaseAll();
+    try { await fetch('/api/logout', { method: 'POST' }); } catch (_) {}
+    showSignIn();
+  });
 
   // Safety: if the page is hidden/blurred or the socket drops mid-press, make
   // sure nothing stays held down (or a stick stays deflected) on the console.

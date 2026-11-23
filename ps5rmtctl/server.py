@@ -6,6 +6,8 @@ reached from any device, ideally over a private overlay network like Tailscale.
 Endpoints (JSON):
     GET  /                 -> touch web UI (no auth; contains no secrets)
     GET  /api/buttons      -> valid button names (no auth)
+    POST /api/login        {token} -> sets the session cookie
+    POST /api/logout       -> ends this browser's session
     GET  /api/status       -> console + session status            (auth)
     POST /api/wake         -> wake console from rest               (auth)
     POST /api/tap          {buttons:[...], delay?, gap?}           (auth)
@@ -15,30 +17,45 @@ Endpoints (JSON):
     POST /api/stick        {stick:'left'|'right', x, y}            (auth)
     GET  /ws               -> WebSocket; low-latency input stream  (auth)
 
-Auth: a bearer token, supplied as ``Authorization: Bearer <token>`` or a
-``?token=`` query parameter (the latter so browsers/WebSockets/PWAs can connect).
+Auth: API clients send ``Authorization: Bearer <token>``. Browsers sign in once
+and then hold an HttpOnly session cookie derived from the token, which is
+Origin-checked on state-changing requests and the WebSocket. Opening
+``/?token=<token>`` exchanges it for the cookie and redirects to a clean URL.
 Bind to your Tailscale IP to keep it off the open LAN.
 """
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import math
-from typing import List
+import weakref
+from typing import Dict, List, Optional, Set, Tuple, Union
 
 from aiohttp import WSMsgType, web
 
-from .buttons import CANONICAL, UnknownButton
+from .auth import (
+    SESSION_COOKIE,
+    SESSION_MAX_AGE,
+    LoginLimiter,
+    SessionManager,
+    TrustedProxies,
+    client_ip,
+    same_origin,
+    tokens_equal,
+)
+from .buttons import CANONICAL, UnknownButton, resolve
 from .core import PS5Error
-from .service import PS5Service
+from .service import ConsoleBusy, PS5Service, clamp_unit
 from .webui import INDEX_HTML
 
 _LOGGER = logging.getLogger(__name__)
 
 _PROTECTED_PREFIXES = ("/api/", "/ws")
-_UNPROTECTED = ("/api/buttons",)
+# Login and logout authenticate themselves; /api/buttons is the healthcheck.
+_UNPROTECTED = ("/api/buttons", "/api/login", "/api/logout")
+_SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
+_NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 
 # Input limits, so one request can't tie up the console session indefinitely.
 MAX_HOLD_SECONDS = 30.0
@@ -53,7 +70,7 @@ class BadRequest(ValueError):
 def _parse_object(text: str) -> dict:
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise BadRequest("invalid JSON") from None
     if not isinstance(data, dict):
         raise BadRequest("expected a JSON object")
@@ -68,7 +85,10 @@ def _number(data: dict, key: str, default: float, maximum: float) -> float:
     value = data.get(key, default)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BadRequest(f"{key} must be a number")
-    value = float(value)
+    try:
+        value = float(value)
+    except OverflowError:  # an integer too large for a float
+        value = math.inf
     if not math.isfinite(value) or not 0 <= value <= maximum:
         raise BadRequest(f"{key} must be between 0 and {maximum:g}")
     return value
@@ -97,31 +117,127 @@ def _stick_args(data: dict):
     return side, data.get("x", 0.0), data.get("y", 0.0)
 
 
-def _check_token(request: web.Request, token: str) -> bool:
-    supplied = request.headers.get("Authorization", "")
-    if supplied.startswith("Bearer "):
-        supplied = supplied[len("Bearer "):]
-    if not supplied:
-        supplied = request.query.get("token", "")
-    # Compare bytes: compare_digest raises TypeError on non-ASCII str input.
-    return hmac.compare_digest(
-        supplied.encode("utf-8", "surrogateescape"), token.encode("utf-8", "surrogateescape")
+def _bearer_token(request: web.Request) -> Optional[str]:
+    """The Bearer credential, if any. Other schemes (e.g. a proxy's Basic auth) are ignored."""
+    scheme, _, value = request.headers.get("Authorization", "").partition(" ")
+    return value.strip() if scheme.lower() == "bearer" else None
+
+
+def _peer_is_trusted(request: web.Request) -> bool:
+    return request.remote in request.app["trusted_proxies"]
+
+
+def _client_ip(request: web.Request) -> str:
+    return client_ip(
+        request.remote,
+        request.headers.getall("X-Forwarded-For", []),
+        request.app["trusted_proxies"],
     )
+
+
+def _first_forwarded(request: web.Request, name: str) -> Optional[str]:
+    """First value of an ``X-Forwarded-*`` header, only from a trusted proxy."""
+    if not _peer_is_trusted(request):
+        return None
+    value = request.headers.get(name, "").split(",")[0].strip()
+    return value or None
+
+
+def _request_scheme(request: web.Request) -> Optional[str]:
+    """The scheme the client used, or None if a proxy may be hiding it."""
+    if request.secure:
+        return "https"
+    forwarded = _first_forwarded(request, "X-Forwarded-Proto")
+    return forwarded.lower() if forwarded else None
+
+
+def _origin_allowed(request: web.Request) -> bool:
+    host = _first_forwarded(request, "X-Forwarded-Host") or request.headers.get("Host")
+    return same_origin(request.headers.get("Origin"), host, _request_scheme(request))
+
+
+def _too_many_attempts(retry_after: int) -> web.Response:
+    return web.json_response(
+        {"error": "too many attempts; try again later"},
+        status=429,
+        headers={"Retry-After": str(retry_after), **_NO_STORE},
+    )
+
+
+def _check_bearer(request: web.Request, supplied: str) -> Optional[web.Response]:
+    """Validate a Bearer token. Failures share the login rate limit."""
+    limiter: LoginLimiter = request.app["limiter"]
+    ip = _client_ip(request)
+    retry_after = limiter.retry_after(ip)
+    if retry_after:
+        return _too_many_attempts(retry_after)
+    if tokens_equal(supplied, request.app["token"]):
+        return None
+    limiter.record_failure(ip)
+    _LOGGER.warning("Rejected API token from %s", ip)
+    return web.json_response({"error": "unauthorized"}, status=401)
+
+
+def _authenticate(request: web.Request) -> Optional[web.Response]:
+    """Return an error response, or None if the request may proceed."""
+    supplied = _bearer_token(request)
+    if supplied is not None:
+        return _check_bearer(request, supplied)
+    session_id = request.app["sessions"].verify(request.cookies.get(SESSION_COOKIE))
+    if session_id is None:
+        return web.json_response({"error": "unauthorized"}, status=401)
+    # Browsers attach cookies to cross-site requests, so anything that changes
+    # state (including the WebSocket upgrade, a GET) must prove its origin.
+    if (request.method not in _SAFE_METHODS or request.path == "/ws") and not _origin_allowed(request):
+        _LOGGER.warning("Blocked cross-origin %s %s from %s", request.method, request.path, _client_ip(request))
+        return web.json_response({"error": "cross-origin request blocked"}, status=403)
+    request["session_id"] = session_id
+    return None
 
 
 @web.middleware
 async def _auth_middleware(request: web.Request, handler):
-    token = request.app["token"]
     path = request.path
     needs_auth = path in _PROTECTED_PREFIXES or path.startswith("/api/")
     if path in _UNPROTECTED:
         needs_auth = False
-    if needs_auth and not _check_token(request, token):
-        return web.json_response({"error": "unauthorized"}, status=401)
+    if needs_auth:
+        denied = _authenticate(request)
+        if denied is not None:
+            return denied
     try:
         return await handler(request)
     except BadRequest as exc:
         return web.json_response({"error": str(exc)}, status=400)
+
+
+def _set_session_cookie(request: web.Request, response: web.StreamResponse) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        request.app["sessions"].issue(),
+        max_age=SESSION_MAX_AGE,
+        path="/",
+        httponly=True,
+        samesite="Strict",
+        secure=_request_scheme(request) == "https",
+    )
+
+
+def _try_token(request: web.Request, supplied: str) -> Union[bool, int]:
+    """Check a sign-in token: True, False, or seconds to wait if rate limited."""
+    limiter: LoginLimiter = request.app["limiter"]
+    ip = _client_ip(request)
+    retry_after = limiter.retry_after(ip)
+    if retry_after:
+        _LOGGER.warning("Rate-limited sign-in from %s", ip)
+        return retry_after
+    if tokens_equal(supplied, request.app["token"]):
+        limiter.reset(ip)
+        _LOGGER.info("Signed in: %s", ip)
+        return True
+    limiter.record_failure(ip)
+    _LOGGER.warning("Failed sign-in from %s", ip)
+    return False
 
 
 def _service(request: web.Request) -> PS5Service:
@@ -135,13 +251,65 @@ async def _run_action(coro):
         return web.json_response({"ok": True, "result": result})
     except UnknownButton as exc:
         return web.json_response({"error": str(exc)}, status=400)
+    except ConsoleBusy as exc:
+        return web.json_response({"error": str(exc)}, status=409)
     except PS5Error as exc:
         return web.json_response({"error": str(exc)}, status=502)
 
 
 # ----------------------------------------------------------------- HTTP routes
 async def handle_index(request: web.Request) -> web.Response:
-    return web.Response(text=INDEX_HTML, content_type="text/html")
+    supplied = request.query.get("token")
+    if supplied is None:
+        return web.Response(
+            text=INDEX_HTML,
+            content_type="text/html",
+            headers={"Referrer-Policy": "no-referrer"},
+        )
+    # Old bookmark or shared link: swap the token for a cookie and get it out of
+    # the address bar and history. A bad token just lands on the sign-in form.
+    remaining = [(k, v) for k, v in request.query.items() if k != "token"]
+    location = str(request.rel_url.with_query(remaining))
+    response = web.Response(status=303, headers={"Location": location, **_NO_STORE})
+    if _try_token(request, supplied) is True:
+        _set_session_cookie(request, response)
+    return response
+
+
+async def handle_login(request: web.Request) -> web.Response:
+    if "Origin" in request.headers and not _origin_allowed(request):
+        return web.json_response({"error": "cross-origin request blocked"}, status=403)
+    data = await _json_body(request)
+    supplied = data.get("token")
+    if not isinstance(supplied, str) or not supplied:
+        raise BadRequest("missing token")
+    result = _try_token(request, supplied)
+    if result is True:
+        response = web.json_response({"ok": True}, headers=_NO_STORE)
+        _set_session_cookie(request, response)
+        return response
+    if result is False:
+        return web.json_response({"error": "invalid token"}, status=401, headers=_NO_STORE)
+    return _too_many_attempts(result)
+
+
+async def handle_logout(request: web.Request) -> web.Response:
+    if "Origin" in request.headers and not _origin_allowed(request):
+        return web.json_response({"error": "cross-origin request blocked"}, status=403)
+    session_id = request.app["sessions"].revoke(request.cookies.get(SESSION_COOKIE))
+    if session_id is not None:
+        sockets = request.app["websockets"]
+        matching = [ws for ws, sid in sockets.items() if sid == session_id]
+        await asyncio.gather(*(ws.close(code=4401, message=b"signed out") for ws in matching))
+    response = web.json_response({"ok": True}, headers=_NO_STORE)
+    response.del_cookie(
+        SESSION_COOKIE,
+        path="/",
+        httponly=True,
+        samesite="Strict",
+        secure=_request_scheme(request) == "https",
+    )
+    return response
 
 
 async def handle_buttons(request: web.Request) -> web.Response:
@@ -256,64 +424,231 @@ async def handle_sw(request: web.Request) -> web.Response:
 
 
 # ------------------------------------------------------------------- WebSocket
+class _LinkGate:
+    """Handles one client's input while the session is not ready.
+
+    The input that triggers a link is remembered and applied once the link is
+    up. Later input is collapsed rather than queued: a release cancels the held
+    press, sticks keep only their latest position, and other buttons are refused
+    so nothing replays in a burst the user never saw.
+    """
+
+    def __init__(self, service: PS5Service, ws: web.WebSocketResponse, owner: object):
+        self.service = service
+        self.ws = ws
+        self.owner = owner
+        self.task: Optional[asyncio.Future] = None
+        self.pending: Optional[dict] = None
+        self.sticks: Dict[str, Tuple[float, float]] = {}
+        self.background: Set[asyncio.Future] = set()
+
+    def intercept(self, action: str, data: dict) -> Optional[dict]:
+        """Return the reply if the gate consumed this input, else None."""
+        if self.task is None and self.service.session_ready:
+            return None
+        deferred = {"ok": True, "action": action, "linking": True}
+        if action == "release":
+            button = resolve(_button(data))
+            if self.pending and self.pending["button"] == button:
+                self.pending["released"] = True
+            return deferred if self.task else None
+        if action == "stick":
+            side, x, y = _stick_args(data)
+            x, y = clamp_unit(x), clamp_unit(y)
+            if self.task is None and x == 0.0 and y == 0.0:
+                return None  # centering never needs a link
+            self.sticks[side] = (x, y)
+            self._start()
+            return deferred
+
+        button = resolve(_button(data)) if action != "tap" else None
+        if action == "press" and self.pending and self.pending["button"] == button:
+            self.pending["released"] = False  # d-pad auto-repeat while linking
+            return deferred
+        if self.pending is not None:
+            return {"error": "Still linking to the console; input ignored.", "linking": True}
+        pending = {"action": action, "button": button, "released": False}
+        if action == "tap":
+            pending["buttons"] = [resolve(b) for b in _buttons(data)]
+            pending["delay"] = _number(data, "delay", 0.1, MAX_TAP_SECONDS)
+        elif action == "hold":
+            pending["duration"] = _number(data, "duration", 1.0, MAX_HOLD_SECONDS)
+        self.pending = pending  # only once it has validated
+        self._start()
+        return deferred
+
+    def _start(self) -> None:
+        if self.task is None:
+            self.task = asyncio.ensure_future(self._finish_link())
+
+    def spawn_hold(self, button: str, duration: float) -> None:
+        """Run a timed hold without stalling this client's input loop."""
+        self.spawn(self._run_hold(button, duration))
+
+    def spawn(self, coro) -> None:
+        task = asyncio.ensure_future(coro)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+
+    async def _run_hold(self, button: str, duration: float) -> None:
+        try:
+            await self.service.hold(button, duration=duration, owner=self.owner)
+        except (PS5Error, UnknownButton) as exc:
+            await self._send({"error": str(exc)})
+
+    async def _send(self, message: dict) -> None:
+        if not self.ws.closed:
+            try:
+                await self.ws.send_json(message)
+            except (ConnectionError, RuntimeError):
+                pass
+
+    async def _replay(self, pending: dict) -> None:
+        action = pending["action"]
+        if action == "tap":
+            await self.service.tap(pending["buttons"], delay=pending["delay"])
+        elif action == "hold":
+            self.spawn_hold(pending["button"], pending["duration"])
+        elif pending["released"]:  # let go while linking: still counts as one tap
+            await self.service.tap([pending["button"]])
+        else:
+            await self.service.press(pending["button"], owner=self.owner)
+            if pending["released"]:
+                await self.service.release(pending["button"], owner=self.owner)
+
+    async def _finish_link(self) -> None:
+        try:
+            await self._send({"linking": True})
+            await self.service.ensure_connected()
+            await self._send({"linked": True})
+            if self.pending is not None:
+                await self._replay(self.pending)
+            while self.sticks:
+                side, (x, y) = self.sticks.popitem()
+                await self.service.stick(side, x, y, owner=self.owner)
+        except PS5Error as exc:
+            await self._send({"error": str(exc)})
+        except Exception:
+            _LOGGER.exception("Unexpected error while linking")
+            await self._send({"error": "internal error"})
+        finally:
+            self.pending = None
+            self.sticks.clear()
+            self.task = None
+
+    async def close(self) -> None:
+        tasks = list(self.background)
+        if self.task is not None:
+            tasks.append(self.task)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _handle_ws_message(gate: _LinkGate, ws: web.WebSocketResponse, text: str) -> None:
+    service, owner = gate.service, gate.owner
+    data = _parse_object(text)
+    action = data.get("action")
+    if action in ("tap", "press", "release", "stick", "hold"):
+        reply = gate.intercept(action, data)
+        if reply is not None:
+            await ws.send_json(reply)
+            return
+    if action == "tap":
+        await service.tap(_buttons(data), delay=_number(data, "delay", 0.1, MAX_TAP_SECONDS))
+    elif action == "press":
+        await service.press(_button(data), owner=owner)
+    elif action == "release":
+        await service.release(_button(data), owner=owner)
+    elif action == "stick":
+        await service.stick(*_stick_args(data), owner=owner)
+    elif action == "hold":
+        duration = _number(data, "duration", 1.0, MAX_HOLD_SECONDS)
+        gate.spawn_hold(resolve(_button(data)), duration)
+    elif action in ("wake", "connect"):
+        # These can take a minute; run them through the gate's task so this
+        # loop keeps reading (and Unlink keeps working) in the meantime.
+        gate.spawn(_run_slow_action(gate, action))
+        return
+    elif action == "disconnect":
+        await service.disconnect()
+    else:
+        await ws.send_json({"error": f"unknown action: {action!r}"})
+        return
+    await ws.send_json({"ok": True, "action": action})
+
+
+async def _run_slow_action(gate: _LinkGate, action: str) -> None:
+    try:
+        await (gate.service.wake() if action == "wake" else gate.service.connect())
+        await gate._send({"ok": True, "action": action})
+    except PS5Error as exc:
+        await gate._send({"error": str(exc)})
+
+
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
-    ws = web.WebSocketResponse(heartbeat=30)
+    # A 10 s heartbeat notices a vanished phone within about 15 s, so a held
+    # input doesn't stay down on the console for long.
+    # The short close timeout keeps shutdown quick when a peer has vanished.
+    ws = web.WebSocketResponse(heartbeat=10, timeout=2)
     await ws.prepare(request)
     service = _service(request)
-    _LOGGER.info("WebSocket client connected: %s", request.remote)
+    client = _client_ip(request)
+    owner = object()
+    gate = _LinkGate(service, ws, owner)
+    sockets = request.app["websockets"]
+    sockets[ws] = request.get("session_id")
+    _LOGGER.info("WebSocket client connected: %s", client)
     try:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
             try:
-                data = _parse_object(msg.data)
-                action = data.get("action")
-                if action == "tap":
-                    await service.tap(
-                        _buttons(data), delay=_number(data, "delay", 0.1, MAX_TAP_SECONDS)
-                    )
-                elif action == "press":
-                    await service.press(_button(data))
-                elif action == "release":
-                    await service.release(_button(data))
-                elif action == "stick":
-                    await service.stick(*_stick_args(data))
-                elif action == "hold":
-                    await service.hold(
-                        _button(data), duration=_number(data, "duration", 1.0, MAX_HOLD_SECONDS)
-                    )
-                elif action == "wake":
-                    await service.wake()
-                elif action == "connect":
-                    await service.connect()
-                elif action == "disconnect":
-                    await service.disconnect()
-                else:
-                    await ws.send_json({"error": f"unknown action: {action!r}"})
-                    continue
-                await ws.send_json({"ok": True, "action": action})
+                await _handle_ws_message(gate, ws, msg.data)
             except (UnknownButton, BadRequest) as exc:
                 await ws.send_json({"error": f"bad request: {exc}"})
             except PS5Error as exc:
                 await ws.send_json({"error": str(exc)})
+            except ConnectionError:
+                raise
+            except Exception:  # one bad message must not kill the client's socket
+                _LOGGER.exception("Unexpected error handling a WebSocket message")
+                await ws.send_json({"error": "internal error"})
     finally:
+        sockets.pop(ws, None)
+        await gate.close()
         # Client vanished (lock screen, network drop, tab close): make sure
         # nothing it was holding stays stuck down on the console.
         try:
-            await service.release_all()
+            await service.release_owner(owner)
         except PS5Error:
             pass
-        _LOGGER.info("WebSocket client disconnected: %s", request.remote)
+        _LOGGER.info("WebSocket client disconnected: %s", client)
     return ws
 
 
-def build_app(service: PS5Service, token: str) -> web.Application:
+def build_app(
+    service: PS5Service,
+    token: str,
+    trusted_proxies: Union[TrustedProxies, str, None] = None,
+) -> web.Application:
     app = web.Application(middlewares=[_auth_middleware])
     app["service"] = service
     app["token"] = token
+    app["sessions"] = SessionManager(token)
+    app["limiter"] = LoginLimiter()
+    app["trusted_proxies"] = (
+        trusted_proxies
+        if isinstance(trusted_proxies, TrustedProxies)
+        else TrustedProxies(trusted_proxies)
+    )
+    app["websockets"] = weakref.WeakKeyDictionary()
     app.add_routes([
         web.get("/", handle_index),
         web.get("/api/buttons", handle_buttons),
+        web.post("/api/login", handle_login),
+        web.post("/api/logout", handle_logout),
         web.get("/api/status", handle_status),
         web.post("/api/wake", handle_wake),
         web.post("/api/connect", handle_connect),
@@ -332,6 +667,13 @@ def build_app(service: PS5Service, token: str) -> web.Application:
     async def _on_startup(app: web.Application):
         app["idle_task"] = asyncio.ensure_future(service.run_idle_watcher())
 
+    async def _on_shutdown(app: web.Application):
+        # Without this, open sockets hold the process up past Docker's stop
+        # grace period and cleanup never runs.
+        await service.abort_link()
+        sockets = list(app["websockets"])
+        await asyncio.gather(*(ws.close(code=1001, message=b"server shutting down") for ws in sockets))
+
     async def _on_cleanup(app: web.Application):
         task = app.get("idle_task")
         if task:
@@ -339,11 +681,19 @@ def build_app(service: PS5Service, token: str) -> web.Application:
         await service.close()
 
     app.on_startup.append(_on_startup)
+    app.on_shutdown.append(_on_shutdown)
     app.on_cleanup.append(_on_cleanup)
     return app
 
 
-def serve(service: PS5Service, token: str, host: str = "127.0.0.1", port: int = 8645) -> None:
+def serve(
+    service: PS5Service,
+    token: str,
+    host: str = "127.0.0.1",
+    port: int = 8645,
+    trusted_proxies: Union[TrustedProxies, str, None] = None,
+) -> None:
     """Blocking: run the API server until interrupted."""
-    app = build_app(service, token)
-    web.run_app(app, host=host, port=port, print=None)
+    app = build_app(service, token, trusted_proxies)
+    # No access log: a migration visit carries the token in its query string.
+    web.run_app(app, host=host, port=port, print=None, access_log=None, shutdown_timeout=5)
