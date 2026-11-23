@@ -1019,7 +1019,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const wait = armLinkWait();
         let reply;
         try { reply = await sendTracked(message); }
+        catch (e) {
+          // Without a reply the server may still have this step queued behind a link.
+          if (e.message === 'no reply') stopBringUp();
+          throw e;
+        }
         finally { if (!reply || !reply.linking) { if (linkWait === wait) linkWait = null; } }
+        if (me.cancelled) {
+          // Cancelled before the reply arrived: drop a step queued behind a link.
+          if (reply.linking) stopBringUp();
+          return;
+        }
         if (reply.linking) {
           await waitForRelink(me, sc, wait);
           if (me.cancelled) return;

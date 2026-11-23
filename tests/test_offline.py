@@ -1405,6 +1405,15 @@ def test_webui_migrates_token_and_waits_out_a_relink():
     assert "await waitForRelink(me, sc, wait)" in html and "m.link_failed" in html
 
 
+def test_webui_cancel_before_ack_drops_a_queued_step():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    start = html.index("reply = await sendTracked(message)")
+    body = html[start:html.index("await waitForRelink(me, sc, wait)", start)]
+    assert "e.message === 'no reply') stopBringUp()" in body
+    assert "if (me.cancelled) {" in body and "if (reply.linking) stopBringUp();" in body
+
+
 def _run():
     tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
