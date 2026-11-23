@@ -20,7 +20,9 @@ Endpoints (JSON):
 Auth: API clients send ``Authorization: Bearer <token>``. Browsers sign in once
 and then hold an HttpOnly session cookie derived from the token, which is
 Origin-checked on state-changing requests and the WebSocket. Opening
-``/?token=<token>`` exchanges it for the cookie and redirects to a clean URL.
+``/?token=<token>`` exchanges it for the cookie and redirects to a clean URL;
+that link has its own failure limit, so a third-party page that loads it cannot
+lock anyone out of sign-in or the API.
 Bind to your Tailscale IP to keep it off the open LAN.
 """
 from __future__ import annotations
@@ -29,6 +31,7 @@ import asyncio
 import json
 import logging
 import math
+import os
 import weakref
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -41,6 +44,7 @@ from .auth import (
     SessionManager,
     TrustedProxies,
     client_ip,
+    rate_limit_keys,
     same_origin,
     tokens_equal,
 )
@@ -56,6 +60,14 @@ _PROTECTED_PREFIXES = ("/api/", "/ws")
 _UNPROTECTED = ("/api/buttons", "/api/login", "/api/logout")
 _SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 _NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+_PAGE_HEADERS = {
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
+}
+# Failures one connecting address may add across forwarded clients. Reaching it
+# takes many distinct clients, since each stops counting at its own limit.
+MAX_PEER_FAILURES = 100
 
 # Input limits, so one request can't tie up the console session indefinitely.
 MAX_HOLD_SECONDS = 30.0
@@ -157,6 +169,27 @@ def _origin_allowed(request: web.Request) -> bool:
     return same_origin(request.headers.get("Origin"), host, _request_scheme(request))
 
 
+def _limit_keys(request: web.Request) -> tuple[str, str | None]:
+    return rate_limit_keys(
+        request.remote,
+        request.headers.getall("X-Forwarded-For", []),
+        request.app["trusted_proxies"],
+    )
+
+
+def _retry_after(request: web.Request, client: str, peer: str | None) -> int:
+    wait = request.app["limiter"].retry_after(client)
+    if peer is not None:
+        wait = max(wait, request.app["peer_limiter"].retry_after(peer))
+    return wait
+
+
+def _record_failure(request: web.Request, client: str, peer: str | None) -> None:
+    request.app["limiter"].record_failure(client)
+    if peer is not None:
+        request.app["peer_limiter"].record_failure(peer)
+
+
 def _too_many_attempts(retry_after: int) -> web.Response:
     return web.json_response(
         {"error": "too many attempts; try again later"},
@@ -167,14 +200,13 @@ def _too_many_attempts(retry_after: int) -> web.Response:
 
 def _check_bearer(request: web.Request, supplied: str) -> Optional[web.Response]:
     """Validate a Bearer token. Failures share the login rate limit."""
-    limiter: LoginLimiter = request.app["limiter"]
-    ip = _client_ip(request)
-    retry_after = limiter.retry_after(ip)
+    ip, peer = _limit_keys(request)
+    retry_after = _retry_after(request, ip, peer)
     if retry_after:
         return _too_many_attempts(retry_after)
     if tokens_equal(supplied, request.app["token"]):
         return None
-    limiter.record_failure(ip)
+    _record_failure(request, ip, peer)
     _LOGGER.warning("Rejected API token from %s", ip)
     return web.json_response({"error": "unauthorized"}, status=401)
 
@@ -212,6 +244,27 @@ async def _auth_middleware(request: web.Request, handler):
         return web.json_response({"error": str(exc)}, status=400)
 
 
+def _cookie_secure(request: web.Request) -> bool:
+    """Whether the session cookie must be HTTPS-only.
+
+    An untrusted ``X-Forwarded-Proto`` is safe to honor here: it can only make
+    the cookie stricter, and it keeps the cookie Secure if the proxy setting is
+    missing or stale.
+    """
+    if _request_scheme(request) == "https":
+        return True
+    values = ",".join(request.headers.getall("X-Forwarded-Proto", []))
+    if "https" not in (v.strip().lower() for v in values.split(",")):
+        return False
+    if not request.app["warnings"].get("untrusted_proxy"):
+        request.app["warnings"]["untrusted_proxy"] = True
+        _LOGGER.warning(
+            "Request forwarded as HTTPS by a peer not in PS5RMTCTL_TRUSTED_PROXIES; "
+            "add the proxy's address so client IPs and origins are read correctly."
+        )
+    return True
+
+
 def _set_session_cookie(request: web.Request, response: web.StreamResponse) -> None:
     response.set_cookie(
         SESSION_COOKIE,
@@ -220,15 +273,37 @@ def _set_session_cookie(request: web.Request, response: web.StreamResponse) -> N
         path="/",
         httponly=True,
         samesite="Strict",
-        secure=_request_scheme(request) == "https",
+        secure=_cookie_secure(request),
     )
+
+
+def _try_link_token(request: web.Request, supplied: str) -> bool:
+    """Check a ``/?token=`` link. Failures only ever limit this link.
+
+    Any website can make a visitor's browser request this URL, so it must not
+    feed the limiter that guards sign-in and the API. Subresource loads (images,
+    scripts) are not sign-in attempts at all.
+    """
+    if request.headers.get("Sec-Fetch-Mode", "navigate") != "navigate":
+        return False
+    limiter: LoginLimiter = request.app["link_limiter"]
+    ip = _client_ip(request)
+    if limiter.retry_after(ip):
+        return False
+    if tokens_equal(supplied, request.app["token"]):
+        limiter.reset(ip)
+        _LOGGER.info("Signed in by link: %s", ip)
+        return True
+    limiter.record_failure(ip)
+    _LOGGER.warning("Failed sign-in link from %s", ip)
+    return False
 
 
 def _try_token(request: web.Request, supplied: str) -> Union[bool, int]:
     """Check a sign-in token: True, False, or seconds to wait if rate limited."""
     limiter: LoginLimiter = request.app["limiter"]
-    ip = _client_ip(request)
-    retry_after = limiter.retry_after(ip)
+    ip, peer = _limit_keys(request)
+    retry_after = _retry_after(request, ip, peer)
     if retry_after:
         _LOGGER.warning("Rate-limited sign-in from %s", ip)
         return retry_after
@@ -236,7 +311,7 @@ def _try_token(request: web.Request, supplied: str) -> Union[bool, int]:
         limiter.reset(ip)
         _LOGGER.info("Signed in: %s", ip)
         return True
-    limiter.record_failure(ip)
+    _record_failure(request, ip, peer)
     _LOGGER.warning("Failed sign-in from %s", ip)
     return False
 
@@ -265,14 +340,14 @@ async def handle_index(request: web.Request) -> web.Response:
         return web.Response(
             text=INDEX_HTML,
             content_type="text/html",
-            headers={"Referrer-Policy": "no-referrer"},
+            headers=_PAGE_HEADERS,
         )
     # Old bookmark or shared link: swap the token for a cookie and get it out of
     # the address bar and history. A bad token just lands on the sign-in form.
     remaining = [(k, v) for k, v in request.query.items() if k != "token"]
     location = str(request.rel_url.with_query(remaining))
     response = web.Response(status=303, headers={"Location": location, **_NO_STORE})
-    if _try_token(request, supplied) is True:
+    if _try_link_token(request, supplied):
         _set_session_cookie(request, response)
     return response
 
@@ -308,7 +383,7 @@ async def handle_logout(request: web.Request) -> web.Response:
         path="/",
         httponly=True,
         samesite="Strict",
-        secure=_request_scheme(request) == "https",
+        secure=_cookie_secure(request),
     )
     return response
 
@@ -440,6 +515,7 @@ class _LinkGate:
         self.owner = owner
         self.task: Optional[asyncio.Future] = None
         self.pending: Optional[dict] = None
+        self.applied = False  # the pending input is on the console; the rest is live
         self.sticks: Dict[str, Tuple[float, float]] = {}
         self.background: Set[asyncio.Future] = set()
 
@@ -447,6 +523,8 @@ class _LinkGate:
         """Return the reply if the gate consumed this input, else None."""
         if self.task is None and self.service.session_ready:
             return None
+        if self.applied and action != "stick":
+            return None  # the link is up, so this goes straight to the service
         deferred = {"ok": True, "action": action, "linking": True}
         if action == "release":
             button = resolve(_button(data))
@@ -514,6 +592,8 @@ class _LinkGate:
             await self.service.tap([pending["button"]])
         else:
             await self.service.press(pending["button"], owner=self.owner)
+            # From here a release must reach the service; the flag is not read again.
+            self.pending, self.applied = None, True
             if pending["released"]:
                 await self.service.release(pending["button"], owner=self.owner)
 
@@ -524,16 +604,18 @@ class _LinkGate:
             await self._send({"linked": True})
             if self.pending is not None:
                 await self._replay(self.pending)
+            self.pending, self.applied = None, True
             while self.sticks:
                 side, (x, y) = self.sticks.popitem()
                 await self.service.stick(side, x, y, owner=self.owner)
         except PS5Error as exc:
-            await self._send({"error": str(exc)})
+            await self._send({"error": str(exc), "link_failed": True})
         except Exception:
             _LOGGER.exception("Unexpected error while linking")
-            await self._send({"error": "internal error"})
+            await self._send({"error": "internal error", "link_failed": True})
         finally:
             self.pending = None
+            self.applied = False
             self.sticks.clear()
             self.task = None
 
@@ -646,12 +728,16 @@ def build_app(
     service: PS5Service,
     token: str,
     trusted_proxies: Union[TrustedProxies, str, None] = None,
+    revocations_path: str | os.PathLike | None = None,
 ) -> web.Application:
     app = web.Application(middlewares=[_auth_middleware])
     app["service"] = service
     app["token"] = token
-    app["sessions"] = SessionManager(token)
+    app["sessions"] = SessionManager(token, revocations_path=revocations_path)
     app["limiter"] = LoginLimiter()
+    app["peer_limiter"] = LoginLimiter(max_failures=MAX_PEER_FAILURES)
+    app["link_limiter"] = LoginLimiter()
+    app["warnings"] = {}
     app["trusted_proxies"] = (
         trusted_proxies
         if isinstance(trusted_proxies, TrustedProxies)
@@ -706,8 +792,9 @@ def serve(
     host: str = "127.0.0.1",
     port: int = 8645,
     trusted_proxies: Union[TrustedProxies, str, None] = None,
+    revocations_path: str | os.PathLike | None = None,
 ) -> None:
     """Blocking: run the API server until interrupted."""
-    app = build_app(service, token, trusted_proxies)
+    app = build_app(service, token, trusted_proxies, revocations_path)
     # No access log: a migration visit carries the token in its query string.
     web.run_app(app, host=host, port=port, print=None, access_log=None, shutdown_timeout=5)

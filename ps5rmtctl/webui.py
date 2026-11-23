@@ -431,9 +431,6 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
 <script>
 (function () {
-  // Earlier versions cached the raw token here. Sign-in is a cookie now.
-  try { localStorage.removeItem('ps5token'); } catch (_) {}
-
   const $ = (id) => document.getElementById(id);
   const bar = $('statusbar'), stat = $('stat'), sentEl = $('sent'), progress = $('progress');
   const linkBtn = $('link'), wakeBtn = $('wake'), fb = $('feedback');
@@ -550,6 +547,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     sock.onclose = (e) => {
       if (sock !== ws) return;
       failPending('connection lost');
+      settleLinkWait('connection lost');
       if (e.code === 4401) { showSignIn(true); return; }
       if (signedOut) return;
       render();
@@ -569,6 +567,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
       } else if (m.error) {
         note(m.error);
       }
+      if (m.linked) settleLinkWait();
+      else if (m.link_failed) settleLinkWait(m.error);
       if (m.linking || m.linked) refreshStatus();
     } catch (_) {} };
   }
@@ -644,8 +644,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   }
   function startPolling() { polling = true; schedulePoll(); }
   function stopPolling() { polling = false; clearTimeout(pollTimer); }
+  let migrating = false;
   function goOnline() {
-    if (signedOut || document.hidden) return;
+    if (signedOut || document.hidden || migrating) return;
     clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling();
   }
   function goOffline() {
@@ -916,6 +917,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // --- shortcuts ---
   const MAX_STEPS = 24, MAX_SHORTCUTS = 12, MAX_NAME = 24;
   const STEP_GAP = 450, WAIT_STEP = 1000, SETTLE_AFTER_LINK = 1500;
+  const LINK_WAIT = 100000;   // longer than the server's wake + link timeouts
   const STEPS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE', 'OPTIONS',
                  'PS', 'HOME', 'L1', 'R1', 'L2', 'R2', 'WAIT'];
   const STEP_SET = new Set(STEPS);
@@ -967,6 +969,30 @@ INDEX_HTML = r"""<!DOCTYPE html>
     me.wakeSleep = () => { clearTimeout(t); resolve(); };
   });
 
+  // A step sent while the session is down is queued by the server, which links
+  // and then applies it. Wait for that, keeping Cancel available throughout.
+  let linkWait = null;
+  function armLinkWait() {
+    const wait = {};
+    wait.promise = new Promise((resolve, reject) => { wait.resolve = resolve; wait.reject = reject; });
+    wait.promise.catch(() => {});
+    linkWait = wait;
+    return wait;
+  }
+  function settleLinkWait(error) {
+    const wait = linkWait;
+    if (!wait) return;
+    linkWait = null;
+    if (error) wait.reject(new Error(error)); else wait.resolve();
+  }
+  async function waitForRelink(me, sc, wait) {
+    me.linking = true;
+    runLabel.textContent = sc.name + ' · linking';
+    const timer = setTimeout(() => { settleLinkWait('Timed out linking'); stopBringUp(); }, LINK_WAIT);
+    try { await wait.promise; }
+    finally { clearTimeout(timer); me.linking = false; }
+  }
+
   async function runSequence(sc) {
     if (run || signedOut) return;
     const me = run = { cancelled: false, linking: false, holding: false, wakeSleep: null };
@@ -990,11 +1016,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const message = hold
           ? { action: 'hold', button: 'PS', duration: HOME_HOLD_SECONDS }
           : { action: 'tap', buttons: [step] };
-        const reply = await sendTracked(message);
-        if (reply.linking) throw new Error('session dropped');
+        const wait = armLinkWait();
+        let reply;
+        try { reply = await sendTracked(message); }
+        finally { if (!reply || !reply.linking) { if (linkWait === wait) linkWait = null; } }
+        if (reply.linking) {
+          await waitForRelink(me, sc, wait);
+          if (me.cancelled) return;
+          runLabel.textContent = sc.name + ' · ' + (i + 1) + '/' + total + ' ' + glyph(step);
+        }
         showSent(glyph(step) + ' sent', 'ok');
         me.holding = hold;
-        await sleep((hold ? HOME_HOLD_SECONDS * 1000 : 0) + STEP_GAP, me);
+        const settle = reply.linking ? SETTLE_AFTER_LINK : 0;   // a fresh link drops early input
+        await sleep((hold ? HOME_HOLD_SECONDS * 1000 : 0) + STEP_GAP + settle, me);
         me.holding = false;
       }
       if (me.cancelled) return;
@@ -1017,6 +1051,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (me.wakeSleep) me.wakeSleep();
     if (me.holding) send({ action: 'release', button: 'PS' });
     if (me.linking) stopBringUp();
+    settleLinkWait();
     showSent('Cancelled', 'wait');
   }
   $('run-cancel').addEventListener('click', cancelRun);
@@ -1205,9 +1240,36 @@ INDEX_HTML = r"""<!DOCTYPE html>
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
+  // Earlier versions cached the raw token in the browser. Swap it for a session
+  // cookie once, and keep it if the server could not give a definite answer.
+  async function migrateSavedToken() {
+    let saved = null;
+    try { saved = localStorage.getItem('ps5token'); } catch (_) { return; }
+    if (saved === null) return;
+    const forget = () => { try { localStorage.removeItem('ps5token'); } catch (_) {} };
+    if (!saved) { forget(); return; }
+    migrating = true;
+    const abort = new AbortController();
+    const abortTimer = setTimeout(() => abort.abort(), 8000);
+    try {
+      const r = await fetch('/api/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: saved }),
+        signal: abort.signal,
+      });
+      if (r.ok || r.status === 400 || r.status === 401) forget();
+    } catch (_) {
+      // Offline or timed out: try again on the next load.
+    } finally {
+      clearTimeout(abortTimer);
+      migrating = false;
+    }
+  }
+
   renderChips();
   render();
-  goOnline();
+  migrateSavedToken().then(goOnline);
 })();
 </script>
 </body>

@@ -442,8 +442,10 @@ def test_origin_and_secure_cookie_behind_trusted_proxy():
         # From an untrusted peer the same headers are ignored.
         async with _client() as client:
             login = await client.post("/api/login", json={"token": GOOD_TOKEN}, headers=forwarded)
-            assert "Secure" not in login.headers["Set-Cookie"]
-            spoofed = {**forwarded, "Origin": "https://remote.example"}
+            # The forwarded scheme can only make the cookie stricter.
+            assert "Secure" in login.headers["Set-Cookie"]
+            cookie = login.headers["Set-Cookie"].split(";")[0]
+            spoofed = {**forwarded, "Origin": "https://remote.example", "Cookie": cookie}
             assert (await client.post("/api/press", data="{}", headers=spoofed)).status == 403
 
     asyncio.run(scenario())
@@ -1070,6 +1072,337 @@ def test_remote_parser_escape_sequences():
     assert _split_remote(leftover + b"[A") == (["UP"], b"")
     actions, leftover = _split_remote(b"\x1b[")
     assert actions == [] and _split_remote(leftover + b"B") == (["DOWN"], b"")
+
+
+# ------------------------------------------------------------ review regressions
+def test_token_link_cannot_lock_out_sign_in():
+    import asyncio
+
+    async def scenario():
+        async with _client() as client:
+            for _ in range(12):
+                r = await client.get("/?token=wrong", allow_redirects=False)
+                assert r.status == 303 and "Set-Cookie" not in r.headers
+            bearer = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            assert (await client.get("/api/status", headers=bearer)).status == 200
+            assert (await client.post("/api/login", json={"token": GOOD_TOKEN})).status == 200
+
+        # The link is still limited against guessing, and images never count.
+        async with _client() as client:
+            image = {"Sec-Fetch-Mode": "no-cors"}
+            r = await client.get(f"/?token={GOOD_TOKEN}", headers=image, allow_redirects=False)
+            assert "Set-Cookie" not in r.headers
+            for _ in range(10):
+                await client.get("/?token=wrong", allow_redirects=False)
+            r = await client.get(f"/?token={GOOD_TOKEN}", allow_redirects=False)
+            assert r.status == 303 and "Set-Cookie" not in r.headers
+
+    asyncio.run(scenario())
+
+
+def test_one_forwarded_client_cannot_lock_out_others():
+    import asyncio
+
+    from ps5rmtctl.server import MAX_PEER_FAILURES
+
+    attacker = {"X-Forwarded-For": "203.0.113.9"}
+    other = {"X-Forwarded-For": "198.51.100.7", "Authorization": f"Bearer {GOOD_TOKEN}"}
+
+    async def scenario():
+        async with _client() as client:  # the proxy is not configured as trusted
+            for _ in range(30):
+                await client.post("/api/login", json={"token": "wrong"}, headers=attacker)
+            r = await client.post("/api/login", json={"token": GOOD_TOKEN}, headers=attacker)
+            assert r.status == 429
+            assert (await client.get("/api/status", headers=other)).status == 200
+
+        # Forging a new address per guess still hits the connection's ceiling.
+        async with _client() as client:
+            for i in range(MAX_PEER_FAILURES):
+                forged = {"X-Forwarded-For": f"203.0.{i // 250}.{i % 250 + 1}"}
+                r = await client.post("/api/login", json={"token": "wrong"}, headers=forged)
+                assert r.status == 401
+            forged = {"X-Forwarded-For": "198.51.100.200"}
+            r = await client.post("/api/login", json={"token": GOOD_TOKEN}, headers=forged)
+            assert r.status == 429
+
+    asyncio.run(scenario())
+
+
+def test_signouts_survive_a_restart():
+    import json
+    import os
+    import stat
+    import tempfile
+    from pathlib import Path
+
+    from ps5rmtctl.auth import SessionManager
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state" / "revoked_sessions.json"
+        first = SessionManager(GOOD_TOKEN, revocations_path=path)
+        signed_out, still_in = first.issue(), first.issue()
+        assert first.revoke(signed_out)
+        assert GOOD_TOKEN not in path.read_text() and signed_out not in path.read_text()
+        if os.name == "posix":
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        restarted = SessionManager(GOOD_TOKEN, revocations_path=path)
+        assert restarted.verify(signed_out) is None and restarted.verify(still_in)
+
+        # Expired entries are dropped, and a damaged file must not stop the server.
+        path.write_text(json.dumps({"old": 1, "bad": "x"}))
+        assert SessionManager(GOOD_TOKEN, revocations_path=path)._revoked == {}
+        path.write_text("not json")
+        assert SessionManager(GOOD_TOKEN, revocations_path=path).verify(still_in)
+
+
+def test_page_refuses_to_be_framed():
+    import asyncio
+
+    async def scenario():
+        async with _client() as client:
+            r = await client.get("/")
+            assert r.headers["X-Frame-Options"] == "DENY"
+            assert "frame-ancestors 'none'" in r.headers["Content-Security-Policy"]
+
+    asyncio.run(scenario())
+
+
+class _TapController(_FakeController):
+    """Behaves like the library: a tap presses, sleeps, then releases."""
+
+    async def async_button(self, button, action, delay=0):
+        import asyncio
+
+        self.calls.append((button, "press" if action == "tap" else action))
+        if action == "tap":
+            await asyncio.sleep(delay)
+            self.calls.append((button, "release"))
+
+
+def test_cancelled_tap_lets_go_of_the_button():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    device.controller = _TapController()
+
+    async def scenario():
+        await service.connect()
+        tap = asyncio.ensure_future(service.tap(["x"], delay=5))
+        await asyncio.sleep(0.01)
+        tap.cancel()
+        await asyncio.gather(tap, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert device.controller.calls == [("CROSS", "press"), ("CROSS", "release")]
+
+
+def test_cancelled_tap_spares_a_button_someone_holds():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    device.controller = _TapController()
+
+    async def scenario():
+        await service.connect()
+        await service.press("x", owner=object())
+        tap = asyncio.ensure_future(service.tap(["x"], delay=5))
+        await asyncio.sleep(0.01)
+        tap.cancel()
+        await asyncio.gather(tap, return_exceptions=True)
+
+    asyncio.run(scenario())
+    assert ("CROSS", "release") not in device.controller.calls
+
+
+def test_release_during_stick_replay_reaches_the_console():
+    import asyncio
+
+    from ps5rmtctl.server import _handle_ws_message, _LinkGate
+
+    service, device = _fake_service(on=True)
+
+    class Socket:
+        closed = True
+
+    async def scenario():
+        owner = object()
+        gate = _LinkGate(service, Socket(), owner)
+        real_stick, entered, proceed = service.stick, asyncio.Event(), asyncio.Event()
+
+        async def slow_stick(*args, **kwargs):
+            entered.set()
+            await proceed.wait()
+            return await real_stick(*args, **kwargs)
+
+        service.stick = slow_stick
+        await _handle_ws_message(gate, {"action": "press", "button": "x"})
+        await _handle_ws_message(gate, {"action": "stick", "stick": "left", "x": 1, "y": 0})
+        await asyncio.wait_for(entered.wait(), 1)
+        reply = await _handle_ws_message(gate, {"action": "release", "button": "x"})
+        assert "linking" not in reply
+        assert ("CROSS", "release") in device.controller.calls
+        proceed.set()
+        await asyncio.wait_for(gate.task, 1)
+        assert "CROSS" not in service._held
+        await gate.close()
+
+    asyncio.run(scenario())
+
+
+def test_link_failure_is_flagged_for_the_page():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    device.online = False
+
+    async def scenario():
+        async with _client(service) as client:
+            ws = await client.ws_connect("/ws", headers={"Authorization": f"Bearer {GOOD_TOKEN}"})
+            await ws.send_json({"action": "tap", "buttons": ["x"]})
+            assert (await _next_with(ws, "link_failed"))["error"]
+            await ws.close()
+
+    asyncio.run(scenario())
+
+
+def test_timed_hold_only_ends_itself():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    calls = device.controller.calls
+
+    async def scenario():
+        await service.connect()
+        owner = object()
+        # Cancelled by the user's release, then pressed and held again.
+        hold = asyncio.ensure_future(service.hold("PS", duration=0.03, owner=owner))
+        await asyncio.sleep(0.005)
+        await service.release("PS", owner=owner)
+        await service.press("PS", owner=owner)
+        await hold
+        assert calls[-1] == ("PS", "press") and owner in service._held["PS"]
+        await service.release("PS", owner=owner)
+
+        # A REST hold ending leaves a WebSocket client's hold alone.
+        calls.clear()
+        await service.press("x", owner=owner)
+        await service.hold("x", duration=0)
+        assert ("CROSS", "release") not in calls and service._held["CROSS"] == {owner}
+
+    asyncio.run(scenario())
+
+
+def test_timed_hold_ends_on_its_own_and_counts_for_its_owner():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+
+    async def scenario():
+        await service.connect()
+        owner = object()
+        hold = asyncio.ensure_future(service.hold("r2", duration=0.02, owner=owner))
+        await asyncio.sleep(0.005)
+        assert service._client_is_holding()
+        await hold
+        assert device.controller.calls[-1] == ("R2", "release") and not service._held
+
+    asyncio.run(scenario())
+
+
+def test_failed_release_continues_and_is_retried():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _fake_service(on=True)
+    controller = device.controller
+    real_button = controller.async_button
+    failing = {"on": False}
+
+    async def flaky(button, action, delay=0):
+        if failing["on"] and button == "CROSS" and action == "release":
+            raise OSError("network down")
+        await real_button(button, action, delay=delay)
+
+    controller.async_button = flaky
+
+    async def scenario():
+        await service.connect()
+        owner = object()
+        await service.press("x", owner=owner)
+        await service.press("up", owner=owner)
+        await service.stick("left", 1, 0, owner=owner)
+        controller.calls.clear()
+        failing["on"] = True
+        try:
+            await service.release_owner(owner)
+        except PS5Error:
+            pass
+        else:
+            raise AssertionError("send failure was hidden")
+        assert ("UP", "release") in controller.calls
+        assert ("stick", "left", (0.0, 0.0)) in controller.calls
+        assert service._unreleased_buttons == {"CROSS"}
+        assert not service._client_is_holding()  # a dead client must not pin the session
+
+        failing["on"] = False
+        controller.calls.clear()
+        await service._release_if_idle()
+        assert ("CROSS", "release") in controller.calls and not service._unreleased_buttons
+
+        # A button pressed again before the retry is not released by it.
+        failing["on"] = True
+        await service.press("x", owner=owner)
+        try:
+            await service.release_owner(owner)
+        except PS5Error:
+            pass
+        failing["on"] = False
+        await service.press("x", owner=owner)
+        controller.calls.clear()
+        await service._release_if_idle()
+        assert ("CROSS", "release") not in controller.calls
+
+    asyncio.run(scenario())
+
+
+def test_idle_watcher_spares_a_session_that_just_linked():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    service.idle_timeout = 0.01
+
+    async def watcher_ticks_mid_link(timeout):
+        await asyncio.sleep(0.02)  # the previous activity is now stale
+        await service._release_if_idle()
+        return True
+
+    device.async_wait_for_session = watcher_ticks_mid_link
+
+    async def scenario():
+        await service.connect()
+        assert service.session_ready
+        await service._release_if_idle()  # the link itself counts as activity
+        assert service.session_ready
+        await asyncio.sleep(0.02)
+        await service._release_if_idle()
+        assert not service.session_ready
+
+    asyncio.run(scenario())
+
+
+def test_webui_migrates_token_and_waits_out_a_relink():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    assert "localStorage.getItem('ps5token')" in html
+    start = html.index("async function migrateSavedToken")
+    body = html[start:html.index("migrateSavedToken().then(goOnline)")]
+    assert "'/api/login'" in body
+    # Kept unless the server gave a definite answer.
+    assert "if (r.ok || r.status === 400 || r.status === 401) forget();" in body
+    assert "session dropped" not in html
+    assert "await waitForRelink(me, sc, wait)" in html and "m.link_failed" in html
 
 
 def _run():

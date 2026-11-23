@@ -11,11 +11,18 @@ from __future__ import annotations
 import hashlib
 import hmac
 import ipaddress
+import json
+import logging
+import os
+import pathlib
 import secrets
+import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable
 from urllib.parse import urlsplit
+
+_LOGGER = logging.getLogger(__name__)
 
 SESSION_COOKIE = "ps5rmtctl_session"
 SESSION_MAX_AGE = 365 * 24 * 3600  # a phone should stay signed in
@@ -49,16 +56,63 @@ class SessionManager:
     """Issues and verifies ``v1.<expiry>.<id>.<signature>`` cookie values.
 
     The signing key is derived from the API token. Rotating the token therefore
-    invalidates every session. Sign-out revocations are kept in memory until the
-    session would have expired, so they do not survive a server restart.
+    invalidates every session. Sign-outs are remembered until the session would
+    have expired. With ``revocations_path`` they also survive a restart; the file
+    holds only session ids and expiry times, which cannot be used to sign in.
     """
 
-    def __init__(self, token: str, *, now: Callable[[], float] = time.time):
+    def __init__(
+        self,
+        token: str,
+        *,
+        now: Callable[[], float] = time.time,
+        revocations_path: str | os.PathLike | None = None,
+    ):
         self._key = hmac.new(
             token.encode("utf-8", "surrogatepass"), b"ps5rmtctl-session-key-v1", hashlib.sha256
         ).digest()
         self._now = now
-        self._revoked: dict = {}
+        self._path = pathlib.Path(revocations_path) if revocations_path else None
+        self._revoked: dict[str, int] = self._load_revocations()
+
+    def _load_revocations(self) -> dict[str, int]:
+        if self._path is None:
+            return {}
+        try:
+            stored = json.loads(self._path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            _LOGGER.warning("Could not read saved sign-outs: %s", type(exc).__name__)
+            return {}
+        if not isinstance(stored, dict):
+            _LOGGER.warning("Ignoring malformed saved sign-outs")
+            return {}
+        now = self._now()
+        return {
+            sid: exp
+            for sid, exp in stored.items()
+            if isinstance(exp, int) and not isinstance(exp, bool) and exp > now
+        }
+
+    def _save_revocations(self) -> None:
+        if self._path is None:
+            return
+        temp = None
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            fd, temp = tempfile.mkstemp(dir=self._path.parent, prefix=".revoked-")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:  # mkstemp is 0600
+                json.dump(self._revoked, handle)
+            os.replace(temp, self._path)
+        except OSError as exc:
+            # The sign-out still holds until the next restart.
+            _LOGGER.warning("Could not save sign-out: %s", type(exc).__name__)
+            if temp is not None:
+                try:
+                    os.unlink(temp)
+                except OSError:
+                    pass
 
     def _sign(self, expiry: str, session_id: str) -> str:
         message = f"v1.{expiry}.{session_id}".encode("ascii")
@@ -91,6 +145,7 @@ class SessionManager:
         now = self._now()
         self._revoked = {sid: exp for sid, exp in self._revoked.items() if exp > now}
         self._revoked[session_id] = int(value.split(".")[1])
+        self._save_revocations()
         return session_id
 
 
@@ -212,6 +267,27 @@ def client_ip(peer: str | None, forwarded_for: Iterable[str], trusted: TrustedPr
         if client not in trusted:
             break
     return client
+
+
+def rate_limit_keys(
+    peer: str | None, forwarded_for: Iterable[str], trusted: TrustedProxies
+) -> tuple[str, str | None]:
+    """Return ``(client_key, peer_key)`` for failed-sign-in limiting.
+
+    Behind a proxy that is not configured as trusted, every client arrives from
+    one address, so limiting by peer would let one client lock out all others.
+    The nearest ``X-Forwarded-For`` hop is written by that proxy and separates
+    them. A directly connected client could forge it, so such requests also
+    count against ``peer_key``, a higher ceiling on the connection's address.
+    """
+    if peer in trusted:
+        return client_ip(peer, forwarded_for, trusted), None
+    peer = peer or "unknown"
+    chain = [part.strip() for header in forwarded_for for part in header.split(",")]
+    nearest = _parse_ip(chain[-1]) if chain else None
+    if nearest is None:
+        return peer, None
+    return str(nearest), peer
 
 
 def same_origin(origin: str | None, host: str | None, scheme: str | None = None) -> bool:

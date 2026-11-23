@@ -126,24 +126,31 @@ system row (Create / PS / Pad / Options) and **two analog thumbsticks**.
 - **Browser sign-in.** The token is exchanged once for a long-lived (1 year)
   `HttpOnly`, `SameSite=Strict` cookie. The cookie holds a signed session value,
   never the token, and the page stores nothing itself. **Sign out** ends that
-  session (sign-outs are remembered until the server restarts).
+  session, and stays in effect across server restarts.
 - **Sign out everywhere** by changing the API token, which invalidates every
   session.
 - **Old `?token=` links** still work for the page: `/?token=<token>` signs you in
-  and redirects to a clean URL. `/api/*` and `/ws` no longer accept `?token=`.
+  and redirects to a clean URL. They have their own failure limit, so a page that
+  loads such a link cannot lock you out of sign-in. `/api/*` and `/ws` no longer
+  accept `?token=`.
+- **Browsers signed in by an older version** swap their saved token for a session
+  cookie on the next visit, with no need to enter it again.
 - **Tokens must be at least 16 characters**, or the server refuses to start.
   Generate one with
   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
 - **Failed sign-ins are rate limited** to 10 per 5 minutes per client.
 - **Cross-site protection.** Cookie-authenticated POSTs and the WebSocket must
-  carry a matching `Origin`. Bearer-token API clients are unaffected.
+  carry a matching `Origin`, and the page refuses to be framed. Bearer-token API
+  clients are unaffected.
 
 **Behind a reverse proxy**, set `PS5RMTCTL_TRUSTED_PROXIES` (or
 `--trusted-proxies`) to the proxy's address, as a comma-separated list of IPs or
 CIDR ranges. It is off by default, and `X-Forwarded-*` headers are ignored from
-any other peer. It enables `Secure` cookies over HTTPS, real client IPs in the
-logs, and per-client rate limiting; without it, all clients behind the proxy
-share one rate-limit bucket. With Docker's published port the proxy appears as
+any other peer. It enables real client IPs in the logs and exact per-client rate
+limiting. If it is missing, cookies forwarded as HTTPS are still marked `Secure`,
+the server logs a warning, and rate limiting falls back to the proxy's nearest
+`X-Forwarded-For` entry with a shared ceiling of 100 failures per 5 minutes. With
+Docker's published port the proxy appears as
 the bridge gateway, which `docker network inspect` shows. The proxy must pass the
 original `Host` or send `X-Forwarded-Host`.
 

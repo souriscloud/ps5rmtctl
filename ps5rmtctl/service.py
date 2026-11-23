@@ -39,6 +39,24 @@ class ConsoleBusy(PS5Error):
     """The console is still waking or linking; the input was not sent."""
 
 
+class _TimedHold:
+    """One timed hold of a button, so its timer can only end that hold."""
+
+    __slots__ = ("owner",)
+
+    def __init__(self, owner: object):
+        self.owner = owner
+
+
+def _holder_owner(holder: object) -> object:
+    return holder.owner if isinstance(holder, _TimedHold) else holder
+
+
+def _drop_holder(holders: set[object], owner: object) -> None:
+    """Remove ``owner``'s direct press and any timed holds it started."""
+    holders.difference_update([h for h in holders if _holder_owner(h) is owner])
+
+
 @contextmanager
 def _library_errors(doing: str):
     """Turn pyremoteplay/network exceptions into a clean :class:`PS5Error`."""
@@ -97,6 +115,9 @@ class PS5Service:
         # an owner so one client's disconnect never lets go of another's input.
         self._held: Dict[str, Set[object]] = {}
         self._stick_owner: Dict[str, object] = {}
+        # Releases that failed to send and are retried while the session lives.
+        self._unreleased_buttons: set[str] = set()
+        self._unreleased_sticks: set[str] = set()
 
     @property
     def device(self):
@@ -134,6 +155,8 @@ class PS5Service:
     def _forget_inputs(self) -> None:
         self._held.clear()
         self._stick_owner.clear()
+        self._unreleased_buttons.clear()
+        self._unreleased_sticks.clear()
 
     def _drop_session(self) -> None:
         self.device.disconnect()
@@ -251,6 +274,8 @@ class PS5Service:
                     raise PS5Error(f"Session failed to start: {err}")
                 if not await self.device.async_wait_for_session(self.session_timeout):
                     raise PS5Error("Timed out waiting for the session to become ready.")
+                # A new session starts its idle period now, not at the last input.
+                self._touch()
         except BaseException:
             self.device.disconnect()
             raise
@@ -296,9 +321,16 @@ class PS5Service:
         await self._ready_for_input()
         async with self._lock:
             self._require_session()
+            await self._retry_releases()
             with _library_errors("send input"):
                 for i, button in enumerate(buttons):
-                    await self.controller.async_button(button, "tap", delay=delay)
+                    try:
+                        await self.controller.async_button(button, "tap", delay=delay)
+                    except asyncio.CancelledError:
+                        # Cancelled between the tap's press and release.
+                        if button not in self._held:
+                            await self._send_releases([button], [])
+                        raise
                     if gap and i < len(buttons) - 1:
                         await asyncio.sleep(gap)
             self._touch()
@@ -313,6 +345,8 @@ class PS5Service:
         await self._ready_for_input()
         async with self._lock:
             self._require_session()
+            self._unreleased_buttons.discard(button)
+            await self._retry_releases()
             with _library_errors("send input"):
                 await self.controller.async_button(button, "press")
             self._held.setdefault(button, set()).add(owner)
@@ -331,10 +365,12 @@ class PS5Service:
             if owner is None:
                 owners.clear()
             else:
-                owners.discard(owner)
+                _drop_holder(owners, owner)
             if owners:
                 return button  # another client is still holding it
             self._held.pop(button, None)
+            self._unreleased_buttons.discard(button)
+            await self._retry_releases()
             with _library_errors("send input"):
                 await self.controller.async_button(button, "release")
             self._touch()
@@ -359,6 +395,8 @@ class PS5Service:
         await self._ready_for_input()
         async with self._lock:
             self._require_session()
+            self._unreleased_sticks.discard(side)
+            await self._retry_releases()
             with _library_errors("send input"):
                 self.controller.stick(side, point=(x, y))
                 self.controller.update_sticks()
@@ -378,38 +416,90 @@ class PS5Service:
         async with self._lock:
             buttons = []
             for button, owners in list(self._held.items()):
-                if owner in owners:
-                    owners.discard(owner)
-                    if not owners:
-                        del self._held[button]
-                        buttons.append(button)
+                had_any = bool(owners)
+                _drop_holder(owners, owner)
+                if had_any and not owners:
+                    del self._held[button]
+                    buttons.append(button)
             sticks = [side for side, who in self._stick_owner.items() if who is owner]
             for side in sticks:
                 del self._stick_owner[side]
             if not self._is_ready() or not (buttons or sticks):
                 return
-            with _library_errors("release input"):
-                for button in buttons:
-                    await self.controller.async_button(button, "release")
+            failure = await self._send_releases(buttons, sticks)
+            if failure is not None:
+                with _library_errors("release input"):
+                    raise failure
+            self._touch()
+
+    async def _send_releases(self, buttons: Iterable[str], sticks: Iterable[str]) -> Exception | None:
+        """Try every release, remember those that failed, return the first error."""
+        failure: Exception | None = None
+        for button in buttons:
+            try:
+                await self.controller.async_button(button, "release")
+                self._unreleased_buttons.discard(button)
+            except _LIBRARY_ERRORS as exc:
+                self._unreleased_buttons.add(button)
+                failure = failure or exc
+        sticks = list(sticks)
+        if sticks:
+            try:
                 for side in sticks:
                     self.controller.stick(side, point=(0.0, 0.0))
-                if sticks:
-                    self.controller.update_sticks()
+                self.controller.update_sticks()
+                self._unreleased_sticks.difference_update(sticks)
+            except _LIBRARY_ERRORS as exc:
+                self._unreleased_sticks.update(sticks)
+                failure = failure or exc
+        return failure
+
+    async def _retry_releases(self) -> None:
+        """Resend failed releases, skipping anything pressed again since. Needs the lock."""
+        if not (self._unreleased_buttons or self._unreleased_sticks) or not self._is_ready():
+            return
+        self._unreleased_buttons.difference_update(self._held)
+        self._unreleased_sticks.difference_update(self._stick_owner)
+        failure = await self._send_releases(
+            list(self._unreleased_buttons), list(self._unreleased_sticks)
+        )
+        if failure is not None:
+            _LOGGER.warning("Retrying input release failed: %s", type(failure).__name__)
+
+    async def _end_timed_hold(self, button: str, holder: _TimedHold) -> None:
+        """Finish one timed hold, unless it was already released or replaced."""
+        async with self._lock:
+            owners = self._held.get(button)
+            if owners is None or holder not in owners:
+                return
+            owners.discard(holder)
+            if owners:
+                return
+            del self._held[button]
+            if not self._is_ready():
+                return
+            self._unreleased_buttons.discard(button)
+            await self._retry_releases()
+            with _library_errors("send input"):
+                await self.controller.async_button(button, "release")
             self._touch()
 
     async def hold(self, name: str, duration: float = 1.0, *, owner: object = None) -> str:
-        button = await self.press(name, owner=owner)
+        holder = _TimedHold(owner)
+        button = await self.press(name, owner=holder)
         # Sleep outside the lock so Unlink and other input still work mid-hold.
         try:
             await asyncio.sleep(duration)
         finally:
-            await self.release(button, owner=owner)
+            await self._end_timed_hold(button, holder)
         return button
 
     def _client_is_holding(self) -> bool:
         # REST presses are excluded: a caller that never releases must not be
         # able to keep the console's only session open forever.
-        return any(o is not None for owners in self._held.values() for o in owners) or any(
+        return any(
+            _holder_owner(o) is not None for owners in self._held.values() for o in owners
+        ) or any(
             o is not None for o in self._stick_owner.values()
         )
 
@@ -425,14 +515,22 @@ class PS5Service:
             pass
 
     async def _release_if_idle(self) -> None:
-        if not self._is_ready() or self._client_is_holding():
+        if self._unreleased_buttons or self._unreleased_sticks:
+            async with self._lock:
+                await self._retry_releases()
+        if not self._is_ready() or self.linking or self._client_is_holding():
             return
         idle = asyncio.get_running_loop().time() - self._last_activity
         if idle < self.idle_timeout:
             return
         async with self._lock:
             idle = asyncio.get_running_loop().time() - self._last_activity
-            if self._is_ready() and not self._client_is_holding() and idle >= self.idle_timeout:
+            if (
+                self._is_ready()
+                and not self.linking
+                and not self._client_is_holding()
+                and idle >= self.idle_timeout
+            ):
                 self._drop_session()
                 _LOGGER.info("Released idle session after %.0fs", idle)
 

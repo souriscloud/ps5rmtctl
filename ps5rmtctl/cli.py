@@ -272,7 +272,14 @@ def cmd_serve(args) -> int:
     print(f"  bind:   http://{args.bind}:{args.port}/")
     print(f"  open:   http://<server-ip>:{args.port}/ and sign in with the API token")
     print("Ctrl-C to stop.\n")
-    serve(service, token, host=args.bind, port=args.port, trusted_proxies=trusted_proxies)
+    serve(
+        service,
+        token,
+        host=args.bind,
+        port=args.port,
+        trusted_proxies=trusted_proxies,
+        revocations_path=config.CONFIG_DIR / "revoked_sessions.json",
+    )
     return 0
 
 
