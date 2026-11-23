@@ -61,6 +61,7 @@ _NO_STORE = {"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
 MAX_HOLD_SECONDS = 30.0
 MAX_TAP_SECONDS = 2.0
 MAX_TAP_BUTTONS = 32
+MAX_WS_REF = 2**53 - 1  # the largest integer a browser can round-trip exactly
 
 
 class BadRequest(ValueError):
@@ -546,15 +547,22 @@ class _LinkGate:
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def _handle_ws_message(gate: _LinkGate, ws: web.WebSocketResponse, text: str) -> None:
+def _message_ref(data: dict) -> int | None:
+    """The client's correlation id, echoed on the direct reply to this message."""
+    ref = data.get("ref")
+    if isinstance(ref, int) and not isinstance(ref, bool) and 0 <= ref <= MAX_WS_REF:
+        return ref
+    return None
+
+
+async def _handle_ws_message(gate: _LinkGate, data: dict) -> dict | None:
+    """Apply one client message and return its direct reply, if it has one."""
     service, owner = gate.service, gate.owner
-    data = _parse_object(text)
     action = data.get("action")
     if action in ("tap", "press", "release", "stick", "hold"):
         reply = gate.intercept(action, data)
         if reply is not None:
-            await ws.send_json(reply)
-            return
+            return reply
     if action == "tap":
         await service.tap(_buttons(data), delay=_number(data, "delay", 0.1, MAX_TAP_SECONDS))
     elif action == "press":
@@ -570,13 +578,12 @@ async def _handle_ws_message(gate: _LinkGate, ws: web.WebSocketResponse, text: s
         # These can take a minute; run them through the gate's task so this
         # loop keeps reading (and Unlink keeps working) in the meantime.
         gate.spawn(_run_slow_action(gate, action))
-        return
+        return None
     elif action == "disconnect":
         await service.disconnect()
     else:
-        await ws.send_json({"error": f"unknown action: {action!r}"})
-        return
-    await ws.send_json({"ok": True, "action": action})
+        return {"error": f"unknown action: {action!r}"}
+    return {"ok": True, "action": action}
 
 
 async def _run_slow_action(gate: _LinkGate, action: str) -> None:
@@ -604,17 +611,24 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         async for msg in ws:
             if msg.type != WSMsgType.TEXT:
                 continue
+            ref = None
             try:
-                await _handle_ws_message(gate, ws, msg.data)
+                data = _parse_object(msg.data)
+                ref = _message_ref(data)
+                reply = await _handle_ws_message(gate, data)
             except (UnknownButton, BadRequest) as exc:
-                await ws.send_json({"error": f"bad request: {exc}"})
+                reply = {"error": f"bad request: {exc}"}
             except PS5Error as exc:
-                await ws.send_json({"error": str(exc)})
+                reply = {"error": str(exc)}
             except ConnectionError:
                 raise
             except Exception:  # one bad message must not kill the client's socket
                 _LOGGER.exception("Unexpected error handling a WebSocket message")
-                await ws.send_json({"error": "internal error"})
+                reply = {"error": "internal error"}
+            if reply is not None:
+                if ref is not None:
+                    reply["ref"] = ref
+                await ws.send_json(reply)
     finally:
         sockets.pop(ws, None)
         await gate.close()

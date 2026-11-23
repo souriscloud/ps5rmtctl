@@ -532,9 +532,87 @@ def test_webui_uses_cookie_session():
     from ps5rmtctl.webui import INDEX_HTML as html
 
     assert "localStorage.removeItem('ps5token')" in html
-    assert "localStorage.setItem" not in html
+    # Storage is written in one place, for layout and shortcuts only.
+    assert html.count("localStorage.setItem") == 1
+    assert "localStorage.setItem(PREFS + key, value)" in html
+    assert "prefSet('mode'" in html and "prefSet('shortcuts'" in html
+    assert html.count("prefSet(") == 3  # the definition plus those two
     assert "Bearer" not in html and "/ws?token" not in html
     assert 'id="signin-form"' in html and "/api/login" in html and "/api/logout" in html
+
+
+def test_webui_has_tv_remote_and_safe_shortcuts():
+    from ps5rmtctl.buttons import resolve
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    for control in ('class="tv"', 'id="mode-remote"', 'id="mode-pad"', 'id="home-btn"', 'id="run-cancel"'):
+        assert control in html, control
+    for button in ("UP", "DOWN", "LEFT", "RIGHT", "CROSS", "CIRCLE", "OPTIONS", "L1", "R1", "L2", "R2"):
+        assert f'data-btn="{button}"' in html and resolve(button) == button
+    assert "MAX_STEPS = 24" in html and "MAX_SHORTCUTS = 12" in html
+    assert "env(safe-area-inset-bottom)" in html and "gesturestart" in html
+    # Saved names are user text and must never be parsed as HTML.
+    assert "innerHTML" not in html
+    # Browser shortcuts are left alone.
+    assert "e.ctrlKey || e.metaKey || e.altKey" in html
+
+
+def test_status_reports_the_wake_and_link_phases():
+    import asyncio
+
+    service, device = _fake_service(on=False)
+    gates = {"wake": None, "link": None}
+
+    async def slow_wake(timeout):
+        await gates["wake"].wait()
+        device.is_on = True
+        return True
+
+    async def slow_connect():
+        await gates["link"].wait()
+        return True
+
+    device.wakeup = lambda user=None: None
+    device.async_wait_for_wakeup = slow_wake
+    device.connect = slow_connect
+
+    async def scenario():
+        gates["wake"], gates["link"] = asyncio.Event(), asyncio.Event()
+        assert (await service.status())["phase"] is None
+        link = asyncio.ensure_future(service.connect())
+        await asyncio.sleep(0.01)
+        assert (await service.status())["phase"] == "waking"
+        gates["wake"].set()
+        await asyncio.sleep(0.01)
+        assert (await service.status())["phase"] == "linking"
+        gates["link"].set()
+        await link
+        status = await service.status()
+        assert status["phase"] is None and status["session_ready"] is True
+
+    asyncio.run(scenario())
+
+
+def test_ws_replies_echo_the_client_ref():
+    import asyncio
+
+    service, _ = _fake_service(on=True)
+
+    async def scenario():
+        await service.connect()
+        async with _client(service) as client:
+            ws = await client.ws_connect("/ws", headers={"Authorization": f"Bearer {GOOD_TOKEN}"})
+            await ws.send_json({"action": "press", "button": "x", "ref": 7})
+            assert (await asyncio.wait_for(ws.receive_json(), 1))["ref"] == 7
+            await ws.send_json({"action": "press", "button": "nope", "ref": 8})
+            reply = await asyncio.wait_for(ws.receive_json(), 1)
+            assert reply["ref"] == 8 and "error" in reply
+            for bad in ("7", True, -1, 2**53, 1.5):
+                await ws.send_json({"action": "release", "button": "x", "ref": bad})
+                assert "ref" not in await asyncio.wait_for(ws.receive_json(), 1), bad
+            await ws.close()
+
+    asyncio.run(scenario())
 
 
 # --------------------------------------------------------------- session health

@@ -3,7 +3,11 @@
 Single self-contained HTML page: no build step, no external assets. Talks to the
 daemon over a WebSocket using press/release pairs so buttons feel like a real
 controller (hold to repeat-scroll, quick tap to select). Sign-in sets an HttpOnly
-cookie, so the page itself never stores the API token.
+cookie, so the page itself never stores the API token. Browser storage holds only
+the chosen layout and the user's saved shortcuts.
+
+Remote Play carries controller input only, so the media row sends ordinary
+controller buttons. There is no volume, TV power or dedicated media key to send.
 """
 
 INDEX_HTML = r"""<!DOCTYPE html>
@@ -18,19 +22,35 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <link rel="apple-touch-icon" href="/icon.svg">
 <link rel="icon" href="/icon.svg">
 <title>PS5 Remote</title>
+<script>
+  // Pick the layout before first paint so the page doesn't flash the wrong one.
+  (function () {
+    var mode = null;
+    try { mode = localStorage.getItem('ps5rmtctl.mode'); } catch (_) {}
+    if (mode !== 'remote' && mode !== 'pad') {
+      var coarse = window.matchMedia && matchMedia('(pointer:coarse)').matches;
+      mode = coarse && Math.min(screen.width, screen.height) < 700 ? 'remote' : 'pad';
+    }
+    document.documentElement.dataset.mode = mode;
+  })();
+</script>
 <style>
   :root {
     --bg0:#07070c; --bg1:#0d0d16;
     --glass:rgba(255,255,255,0.045); --glass-brd:rgba(255,255,255,0.09);
     --txt:#eef0f7; --muted:#8d92a8;
     --accent:#3b82f6; --accent2:#7c5cff;
-    --ok:#34d399; --bad:#fb7185;
+    --ok:#34d399; --bad:#fb7185; --warn:#fbbf24;
     --tri:#46e0a8; --cir:#ff6b7d; --sqr:#ef72d2; --cro:#7aa6ff;
     --r:18px;
   }
   * { box-sizing:border-box; -webkit-tap-highlight-color:transparent;
       -webkit-user-select:none; user-select:none; -webkit-touch-callout:none; }
+  html { touch-action:manipulation; -webkit-text-size-adjust:100%; text-size-adjust:100%; }
   html,body { margin:0; min-height:100%; }
+  input { -webkit-user-select:text; user-select:text; }
+  button { font-family:inherit; }
+  [hidden] { display:none !important; }
   body {
     min-height:100dvh; color:var(--txt); overscroll-behavior:none;
     font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,sans-serif;
@@ -41,9 +61,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       linear-gradient(180deg, var(--bg1), var(--bg0));
     background-attachment:fixed;
     display:flex; flex-direction:column; align-items:center;
-    padding:calc(env(safe-area-inset-top) + 10px) 14px calc(env(safe-area-inset-bottom) + 14px);
+    padding:calc(env(safe-area-inset-top) + 10px) calc(env(safe-area-inset-right) + 14px)
+      calc(env(safe-area-inset-bottom) + 12px) calc(env(safe-area-inset-left) + 14px);
   }
-  .wrap { width:100%; max-width:470px; flex:1; display:flex; flex-direction:column; gap:14px;
+  .wrap { width:100%; max-width:470px; flex:1; display:flex; flex-direction:column; gap:10px;
     animation:rise .5s cubic-bezier(.2,.8,.2,1) both; }
   @keyframes rise { from { opacity:0; transform:translateY(14px) scale(.98); } }
 
@@ -52,20 +73,43 @@ INDEX_HTML = r"""<!DOCTYPE html>
     background:linear-gradient(90deg,#fff,#c7d2fe); -webkit-background-clip:text;
     background-clip:text; color:transparent; }
   .brand b { font-weight:800; }
-  .pill { margin-left:auto; display:flex; align-items:center; gap:8px; min-width:0;
-    padding:7px 12px; border-radius:999px; background:var(--glass);
-    border:1px solid var(--glass-brd); backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px); }
-  #dot { width:9px; height:9px; border-radius:50%; background:#6b7080; flex:0 0 auto;
-    box-shadow:0 0 0 0 rgba(0,0,0,0); transition:background .25s, box-shadow .25s; }
-  #dot.on  { background:var(--ok);  box-shadow:0 0 10px 1px rgba(52,211,153,.7); }
-  #dot.off { background:var(--bad); box-shadow:0 0 10px 1px rgba(251,113,133,.6); }
-  #stat { font-size:12.5px; color:var(--muted); overflow:hidden; text-overflow:ellipsis;
-    white-space:nowrap; max-width:46vw; }
+  .modes { margin-left:auto; display:flex; padding:3px; border-radius:12px;
+    background:var(--glass); border:1px solid var(--glass-brd); }
+  .modes button { appearance:none; border:0; background:transparent; color:var(--muted);
+    min-height:32px; padding:0 12px; border-radius:9px; font-size:12.5px; font-weight:700; cursor:pointer; }
+  .modes button[aria-pressed="true"] { color:#fff;
+    background:linear-gradient(165deg,var(--accent),var(--accent2)); }
+
+  .statusbar { position:relative; overflow:hidden; display:flex; align-items:center; gap:9px;
+    min-height:40px; padding:8px 12px; border-radius:13px; background:var(--glass);
+    border:1px solid var(--glass-brd); }
+  #dot { width:10px; height:10px; border-radius:50%; background:#6b7080; flex:0 0 auto;
+    transition:background .25s, box-shadow .25s; }
+  .statusbar[data-state="ready"] #dot { background:var(--ok); box-shadow:0 0 10px 1px rgba(52,211,153,.7); }
+  .statusbar[data-state="idle"] #dot { background:#a5b4fc; }
+  .statusbar[data-state="waking"] #dot,
+  .statusbar[data-state="linking"] #dot { background:var(--warn); animation:pulse 1s ease-in-out infinite; }
+  .statusbar[data-state="offline"] #dot,
+  .statusbar[data-state="auth"] #dot { background:var(--bad); box-shadow:0 0 10px 1px rgba(251,113,133,.6); }
+  @keyframes pulse { 50% { opacity:.35; } }
+  #stat { flex:1; min-width:0; font-size:13px; font-weight:600; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  #sent { flex:0 0 auto; max-width:45%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    font-size:12px; font-weight:700; color:var(--muted); opacity:0; transition:opacity .15s; }
+  #sent.show { opacity:1; }
+  #sent.ok { color:var(--ok); } #sent.bad { color:var(--bad); } #sent.wait { color:var(--warn); }
+  .progress { position:absolute; left:0; right:0; bottom:0; height:3px; display:none; }
+  .progress i { display:block; height:100%; width:0; background:var(--warn); transition:width .5s linear; }
+  .statusbar[data-state="waking"] .progress,
+  .statusbar[data-state="linking"] .progress { display:block; }
+  .statusbar[data-state="linking"] .progress i { width:35% !important; transition:none;
+    animation:slide 1.1s ease-in-out infinite alternate; }
+  @keyframes slide { from { margin-left:0; } to { margin-left:65%; } }
 
   .actions { display:flex; gap:10px; }
-  .sys { flex:1; appearance:none; cursor:pointer; color:var(--txt);
+  .sys { flex:1; min-height:40px; appearance:none; cursor:pointer; color:var(--txt);
     background:var(--glass); border:1px solid var(--glass-brd); border-radius:14px;
-    padding:11px 12px; font-size:13.5px; font-weight:600; letter-spacing:.02em;
+    padding:8px 10px; font-size:13.5px; font-weight:600; letter-spacing:.02em;
     backdrop-filter:blur(10px); -webkit-backdrop-filter:blur(10px);
     transition:transform .12s, background .18s, border-color .18s, box-shadow .18s; }
   .sys:hover { border-color:rgba(255,255,255,0.18); }
@@ -104,8 +148,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     background:radial-gradient(120% 120% at 50% 30%, rgba(255,255,255,0.06), rgba(255,255,255,0.012));
     box-shadow:inset 0 2px 14px rgba(0,0,0,0.55), 0 8px 24px rgba(0,0,0,0.35); }
   .cluster { display:grid; gap:clamp(6px,1.8vw,9px);
-    grid-template-columns:repeat(3, clamp(40px,11.5vw,62px));
-    grid-template-rows:repeat(3, clamp(40px,11.5vw,62px)); }
+    grid-template-columns:repeat(3, clamp(34px,11.5vw,62px));
+    grid-template-rows:repeat(3, clamp(34px,11.5vw,62px)); }
   .cluster .c { display:flex; align-items:center; justify-content:center; }
   .cluster .c::after { content:""; width:8px; height:8px; border-radius:50%;
     background:rgba(255,255,255,0.10); }
@@ -153,20 +197,93 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-size:10px; font-weight:700; letter-spacing:.14em; color:var(--muted); pointer-events:none; }
 
   .hint { display:none; text-align:center; color:var(--muted); font-size:11.5px; letter-spacing:.02em; }
+  html[data-mode="remote"] .hint { display:none !important; }
   .hint kbd { font:inherit; padding:1px 6px; border-radius:6px; background:var(--glass);
     border:1px solid var(--glass-brd); }
   @media (hover:hover) and (pointer:fine) { .hint { display:block; } }
 
-  #signin { position:fixed; inset:0; z-index:10; display:none; align-items:center;
-    justify-content:center; padding:20px; background:var(--bg0); }
-  #signin.show { display:flex; }
-  #signin form { width:100%; max-width:340px; display:flex; flex-direction:column; gap:12px; }
-  #signin h1 { margin:0; font-size:20px; }
+  /* TV remote */
+  .tv { display:none; flex:1; flex-direction:column; gap:10px; min-height:0; }
+  html[data-mode="remote"] .tv { display:flex; }
+  html[data-mode="remote"] .controls { display:none; }
+  /* Gamepad is tall: keep shortcuts above it instead of below the fold. */
+  html:not([data-mode="remote"]) .controls { order:1; }
+  .ring { position:relative; flex:0 0 auto; margin:auto; aspect-ratio:1/1; border-radius:50%; overflow:hidden;
+    width:max(170px, min(100%, 420px, calc(100dvh - 398px - env(safe-area-inset-top) - env(safe-area-inset-bottom))));
+    border:1px solid var(--glass-brd);
+    background:
+      linear-gradient(45deg, transparent calc(50% - .5px), rgba(255,255,255,.1) 50%, transparent calc(50% + .5px)),
+      linear-gradient(-45deg, transparent calc(50% - .5px), rgba(255,255,255,.1) 50%, transparent calc(50% + .5px)),
+      radial-gradient(120% 120% at 50% 25%, rgba(255,255,255,.1), rgba(255,255,255,.02));
+    box-shadow:inset 0 2px 18px rgba(0,0,0,.55), 0 10px 28px rgba(0,0,0,.4); }
+  .ring .btn.w { position:absolute; border:0; border-radius:0; background:transparent; box-shadow:none;
+    color:#e7eaf6; font-size:clamp(20px,6vw,28px); padding:7%; backdrop-filter:none; -webkit-backdrop-filter:none; }
+  .ring .btn.w:active, .ring .btn.w.active { transform:none; box-shadow:none;
+    background:linear-gradient(165deg,var(--accent),var(--accent2)); }
+  .ring .up { left:0; right:0; top:0; height:50%; align-items:flex-start; clip-path:polygon(0 0,100% 0,50% 100%); }
+  .ring .down { left:0; right:0; bottom:0; height:50%; align-items:flex-end; clip-path:polygon(50% 0,100% 100%,0 100%); }
+  .ring .left { left:0; top:0; bottom:0; width:50%; justify-content:flex-start; clip-path:polygon(0 0,100% 50%,0 100%); }
+  .ring .right { right:0; top:0; bottom:0; width:50%; justify-content:flex-end; clip-path:polygon(0 50%,100% 0,100% 100%); }
+  .ring .ok { position:absolute; z-index:1; left:30%; top:30%; width:40%; height:40%; border-radius:50%;
+    font-size:clamp(20px,6vw,28px); letter-spacing:.04em; }
+  .nav, .media { display:grid; gap:7px; }
+  .nav { grid-template-columns:repeat(4,1fr); }
+  .media { grid-template-columns:repeat(5,1fr); }
+  .nav .btn, .media .btn { min-height:50px; border-radius:13px; flex-direction:column; gap:2px;
+    font-size:11.5px; padding:3px 2px; line-height:1.1; }
+  .nav .btn b, .media .btn b { font-size:17px; line-height:1; }
+  .media-note { margin:0; text-align:center; color:var(--muted); font-size:11px; line-height:1.25; }
+
+  /* shortcuts */
+  .shortcuts { display:flex; gap:7px; overflow-x:auto; padding:1px; scrollbar-width:none;
+    -webkit-overflow-scrolling:touch; touch-action:pan-x; }
+  .shortcuts::-webkit-scrollbar { display:none; }
+  .chip { flex:0 0 auto; appearance:none; cursor:pointer; min-height:42px; max-width:170px; padding:0 13px;
+    overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--txt); font-size:13px; font-weight:700;
+    border-radius:12px; background:var(--glass); border:1px solid var(--glass-brd); }
+  .chip.primary { border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); color:#fff; }
+  .chip.editing { border-color:var(--warn); color:var(--warn); }
+  .chip:active { transform:scale(.97); }
+  .runbar { display:flex; align-items:center; gap:10px; min-height:42px; padding:0 6px 0 12px; border-radius:12px;
+    background:rgba(251,191,36,.12); border:1px solid rgba(251,191,36,.4); }
+  #run-label { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+    font-size:13px; font-weight:700; }
+  #run-cancel { flex:0 0 auto; min-height:34px; padding:0 14px; border-radius:9px; border:0; cursor:pointer;
+    font-size:13px; font-weight:800; color:#1b1405; background:var(--warn); }
+
+  /* overlays */
+  .overlay { position:fixed; inset:0; z-index:10; display:none; align-items:center; justify-content:center;
+    overflow-y:auto; background:var(--bg0);
+    padding:calc(env(safe-area-inset-top) + 20px) calc(env(safe-area-inset-right) + 20px)
+      calc(env(safe-area-inset-bottom) + 20px) calc(env(safe-area-inset-left) + 20px); }
+  .overlay.show { display:flex; }
+  #signin form, .sheet { width:100%; max-width:360px; margin:auto; display:flex; flex-direction:column; gap:12px; }
+  #signin img { width:58px; height:58px; border-radius:15px; }
+  #signin h1, .sheet h2 { margin:0; font-size:21px; }
   #signin p { margin:0; color:var(--muted); font-size:13.5px; line-height:1.4; }
-  #signin input { width:100%; padding:13px 14px; border-radius:14px; font-size:16px;
-    color:var(--txt); background:var(--glass); border:1px solid var(--glass-brd);
-    -webkit-user-select:text; user-select:text; }
+  .overlay input[type="password"], .overlay input[type="text"] { width:100%; min-height:48px; padding:12px 14px;
+    border-radius:13px; font-size:16px; color:var(--txt); background:var(--glass); border:1px solid var(--glass-brd); }
+  .overlay input:focus-visible, .overlay button:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .field { position:relative; }
+  .field input { padding-right:68px !important; }
+  #signin-toggle { position:absolute; right:5px; top:5px; bottom:5px; padding:0 11px; border:0; border-radius:9px;
+    cursor:pointer; color:var(--muted); background:transparent; font-size:12.5px; font-weight:700; }
+  #signin-submit { min-height:48px; flex:none; color:#fff; border-color:transparent;
+    background:linear-gradient(165deg,var(--accent),var(--accent2)); }
   #signin-error { color:var(--bad); min-height:1.2em; }
+
+  .seq { display:flex; flex-wrap:wrap; align-content:flex-start; gap:5px; min-height:64px; max-height:112px;
+    overflow-y:auto; padding:8px; border-radius:12px; background:var(--glass); border:1px solid var(--glass-brd); }
+  .seq span { padding:4px 7px; border-radius:7px; font-size:12px; font-weight:700; background:rgba(255,255,255,.1); }
+  .seq em { color:var(--muted); font-size:12.5px; font-style:normal; }
+  .count { color:var(--muted); font-size:12px; text-align:right; }
+  .palette { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; }
+  .palette button { min-height:42px; padding:0 2px; border-radius:10px; cursor:pointer; color:var(--txt);
+    font-size:12px; font-weight:700; background:var(--glass); border:1px solid var(--glass-brd); }
+  .palette button:active { background:var(--accent); }
+  .sheet-actions { display:flex; gap:8px; }
+  #sc-delete { color:var(--bad); }
+  #sc-save { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
 
   #feedback { pointer-events:none; line-height:1; transform:scale(.6); opacity:0;
     font-size:clamp(46px,15vw,82px); font-weight:800; color:#fff;
@@ -179,14 +296,47 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <div class="wrap">
   <header>
     <div class="brand">PS5&nbsp;<b>Remote</b></div>
-    <div class="pill"><span id="dot"></span><span id="stat">connecting…</span></div>
+    <div class="modes" role="group" aria-label="Control layout">
+      <button id="mode-remote" type="button" data-mode="remote">Remote</button>
+      <button id="mode-pad" type="button" data-mode="pad">Gamepad</button>
+    </div>
   </header>
+
+  <div class="statusbar" id="statusbar" data-state="connecting">
+    <span id="dot"></span><span id="stat" role="status">Connecting…</span>
+    <span id="sent" aria-hidden="true"></span>
+    <div class="progress" aria-hidden="true"><i id="progress"></i></div>
+  </div>
 
   <div class="actions">
     <button class="sys" id="link">Link</button>
     <button class="sys" id="wake">Wake</button>
     <button class="sys" id="logout">Sign out</button>
   </div>
+
+  <section class="tv" aria-label="TV remote">
+    <div class="ring">
+      <button class="btn w up" data-btn="UP" aria-label="Up">▲</button>
+      <button class="btn w left" data-btn="LEFT" aria-label="Left">◀</button>
+      <button class="btn w right" data-btn="RIGHT" aria-label="Right">▶</button>
+      <button class="btn w down" data-btn="DOWN" aria-label="Down">▼</button>
+      <button class="btn ok" data-btn="CROSS" aria-label="OK (Cross)">OK</button>
+    </div>
+    <div class="nav">
+      <button class="btn" data-btn="CIRCLE" aria-label="Back (Circle)"><b>○</b>Back</button>
+      <button class="btn" id="home-btn" aria-label="Home (hold PS button)"><b>⌂</b>Home</button>
+      <button class="btn" data-btn="PS" aria-label="Control center (PS button)"><b>PS</b>Menu</button>
+      <button class="btn" data-btn="OPTIONS" aria-label="Options"><b>≡</b>Options</button>
+    </div>
+    <div class="media" role="group" aria-label="Media controls">
+      <button class="btn" data-btn="L2" aria-label="L2, rewind in some apps"><b>◀◀</b>L2</button>
+      <button class="btn" data-btn="L1" aria-label="L1, previous in some apps"><b>▮◀</b>L1</button>
+      <button class="btn" data-btn="CROSS" aria-label="Cross, play or pause in most apps"><b>▶❚❚</b>✕</button>
+      <button class="btn" data-btn="R1" aria-label="R1, next in some apps"><b>▶▮</b>R1</button>
+      <button class="btn" data-btn="R2" aria-label="R2, fast-forward in some apps"><b>▶▶</b>R2</button>
+    </div>
+    <p class="media-note">Sends controller buttons, so results vary by app. No volume or TV power.</p>
+  </section>
 
   <div class="controls">
     <div class="flash"><div id="feedback"></div></div>
@@ -232,21 +382,51 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="hint">
-      <kbd>↑↓←→</kbd> d-pad · <kbd>WASD</kbd>/<kbd>IJKL</kbd> sticks · <kbd>↵</kbd> ✕ · <kbd>⌫</kbd> ○ · <kbd>Tab</kbd> PS
+      <kbd>↑↓←→</kbd> d-pad · <kbd>WASD</kbd>/<kbd>IJKL</kbd> sticks · <kbd>↵</kbd> ✕ · <kbd>⌫</kbd> ○ · <kbd>Tab</kbd> PS · <kbd>Esc</kbd> stop shortcut
     </div>
+  </div>
+
+  <div class="shortcuts" id="shortcuts" role="group" aria-label="Shortcuts"></div>
+  <div class="runbar" id="runbar" hidden>
+    <span id="run-label" role="status"></span>
+    <button id="run-cancel" type="button">Cancel</button>
   </div>
 </div>
 
-<div id="signin">
+<div id="signin" class="overlay">
   <form id="signin-form">
+    <img src="/icon.svg" alt="">
     <h1>PS5 Remote</h1>
-    <p>Enter the API token to sign in. This device stays signed in.</p>
+    <p id="signin-intro">Enter the API token to sign in. This device stays signed in.</p>
     <input type="text" name="username" value="ps5rmtctl" autocomplete="username" hidden>
-    <input id="signin-token" type="password" name="password" placeholder="API token"
-      autocomplete="current-password" autocapitalize="off" spellcheck="false" required>
+    <div class="field">
+      <input id="signin-token" type="password" name="password" placeholder="API token" aria-label="API token"
+        autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" required>
+      <button id="signin-toggle" type="button" aria-pressed="false">Show</button>
+    </div>
     <button class="sys" id="signin-submit" type="submit">Sign in</button>
     <p id="signin-error" role="alert"></p>
   </form>
+</div>
+
+<div id="editor" class="overlay" role="dialog" aria-modal="true" aria-labelledby="sc-title">
+  <div class="sheet">
+    <h2 id="sc-title">New shortcut</h2>
+    <input id="sc-name" type="text" maxlength="24" placeholder="Name" aria-label="Shortcut name"
+      autocomplete="off" autocapitalize="sentences" spellcheck="false">
+    <div class="seq" id="sc-seq" aria-live="polite"></div>
+    <div class="count" id="sc-count"></div>
+    <div class="palette" id="sc-palette" role="group" aria-label="Add a step"></div>
+    <div class="sheet-actions">
+      <button class="sys" id="sc-undo" type="button">Undo</button>
+      <button class="sys" id="sc-clear" type="button">Clear</button>
+      <button class="sys" id="sc-delete" type="button">Delete</button>
+    </div>
+    <div class="sheet-actions">
+      <button class="sys" id="sc-close" type="button">Cancel</button>
+      <button class="sys" id="sc-save" type="button">Save</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -254,97 +434,235 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // Earlier versions cached the raw token here. Sign-in is a cookie now.
   try { localStorage.removeItem('ps5token'); } catch (_) {}
 
-  const dot = document.getElementById('dot');
-  const stat = document.getElementById('stat');
-  const linkBtn = document.getElementById('link');
-  const fb = document.getElementById('feedback');
-  let linked = false, busy = false, signedOut = false, fbTimer;
+  const $ = (id) => document.getElementById(id);
+  const bar = $('statusbar'), stat = $('stat'), sentEl = $('sent'), progress = $('progress');
+  const linkBtn = $('link'), wakeBtn = $('wake'), fb = $('feedback');
 
-  // Prettier glyphs for the center flash.
+  // Layout and shortcuts are per-browser conveniences. Storage can be missing or
+  // blocked (private mode), so the page must work without it.
+  const PREFS = 'ps5rmtctl.';
+  function prefGet(key) { try { return localStorage.getItem(PREFS + key); } catch (_) { return null; } }
+  function prefSet(key, value) {
+    try { localStorage.setItem(PREFS + key, value); return true; } catch (_) { return false; }
+  }
+
+  // Prettier glyphs for feedback.
   const GLYPH = { CROSS:'✕', CIRCLE:'○', SQUARE:'□', TRIANGLE:'△',
-                  UP:'▲', DOWN:'▼', LEFT:'◀', RIGHT:'▶', PS:'PS' };
+                  UP:'▲', DOWN:'▼', LEFT:'◀', RIGHT:'▶', PS:'PS', OPTIONS:'Options',
+                  SHARE:'Create', TOUCHPAD:'Pad', HOME:'Home', WAIT:'Wait 1s' };
+  const glyph = (name) => GLYPH[name] || name;
+  let fbTimer, sentTimer;
   function flash(name) {
-    fb.textContent = GLYPH[name] || name;
+    fb.textContent = glyph(name);
     fb.classList.add('show');
     clearTimeout(fbTimer);
     fbTimer = setTimeout(() => fb.classList.remove('show'), 220);
   }
+  function showSent(text, kind) {
+    sentEl.textContent = text;
+    sentEl.className = 'show ' + kind;
+    clearTimeout(sentTimer);
+    sentTimer = setTimeout(() => sentEl.classList.remove('show'), kind === 'ok' ? 1100 : 2600);
+  }
+
+  // --- connection and console state ---
+  const WAKE_SECONDS = 24;   // typical time from rest mode to ready
+  let signedOut = false, serverDown = false, lastStatus = null;
+  let pendingPhase = null, stopRequested = false;   // a wake/link this page started
+  let errorNote = '', errorTimer, wakeStartedAt = 0, wakeTicker = null;
+
+  const socketOpen = () => !!ws && ws.readyState === 1;
+  const isReady = () => !!(lastStatus && lastStatus.session_ready) && socketOpen();
+  function phase() {
+    if (lastStatus && lastStatus.phase) return lastStatus.phase;
+    if (lastStatus && lastStatus.linking) return 'linking';
+    return pendingPhase;
+  }
+  function note(message) {
+    errorNote = message;
+    clearTimeout(errorTimer);
+    errorTimer = setTimeout(() => { errorNote = ''; render(); }, 7000);
+    render();
+  }
+
+  function deriveState() {
+    if (signedOut) return ['auth', 'Signed out'];
+    if (document.hidden) return ['connecting', 'Paused'];
+    if (serverDown) return ['offline', 'Server offline. Retrying…'];
+    const p = phase();
+    if (p === 'waking') {
+      const left = Math.ceil(WAKE_SECONDS - (Date.now() - wakeStartedAt) / 1000);
+      return ['waking', left > 0 ? 'Waking console… about ' + left + ' s' : 'Still waking…'];
+    }
+    if (p) return ['linking', 'Linking…'];
+    if (!socketOpen()) return ['connecting', lastStatus ? 'Reconnecting…' : 'Connecting…'];
+    if (!lastStatus) return ['connecting', 'Connecting…'];
+    const s = lastStatus;
+    if (s.session_ready) return ['ready', 'Ready' + (s.app ? ' · ' + s.app : '')];
+    if (s.reachable === false) return ['offline', 'Console offline'];
+    if (s.on) return ['idle', (s.app || 'Console on') + ' · not linked'];
+    return ['idle', 'Rest mode · tap Wake'];
+  }
+
+  function render() {
+    const [state, text] = deriveState();
+    if (state === 'waking') {
+      if (!wakeStartedAt) { wakeStartedAt = Date.now(); return render(); }
+      if (!wakeTicker) wakeTicker = setInterval(render, 500);
+      const pct = Math.min(95, (Date.now() - wakeStartedAt) / (WAKE_SECONDS * 10));
+      progress.style.width = pct + '%';
+    } else {
+      wakeStartedAt = 0;
+      clearInterval(wakeTicker); wakeTicker = null;
+      progress.style.width = '0';
+    }
+    bar.dataset.state = state;
+    stat.textContent = errorNote && state !== 'auth' ? '⚠ ' + errorNote : text;
+
+    const inFlight = state === 'waking' || state === 'linking';
+    linkBtn.textContent = inFlight ? 'Stop' : (state === 'ready' ? 'Unlink' : 'Link');
+    linkBtn.classList.toggle('linked', state === 'ready');
+    linkBtn.classList.toggle('busy', inFlight);
+    wakeBtn.disabled = inFlight;
+    wakeBtn.textContent = state === 'waking' ? 'Waking…' : 'Wake';
+  }
 
   // --- websocket with auto-reconnect ---
-  let ws = null, reconnectTimer = null, pollTimer = null;
+  let ws = null, reconnectTimer = null, pollTimer = null, polling = false, statusSeq = 0;
+  let nextRef = 1;
+  const pendingRefs = new Map();
+  const ACK_TIMEOUT = 4000;
+  const STATUS_FETCH_TIMEOUT = 12000;
+
   function wsUrl() {
     const proto = location.protocol === 'https:' ? 'wss' : 'ws';
     return `${proto}://${location.host}/ws`;
   }
+  function failPending(message) {
+    pendingRefs.forEach((p) => { clearTimeout(p.timer); p.reject(new Error(message)); });
+    pendingRefs.clear();
+  }
   function connect() {
     if (signedOut) return;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;  // already connecting/open
-    ws = new WebSocket(wsUrl());
-    ws.onopen = () => { stat.textContent = 'connected'; refreshStatus(); };
-    ws.onclose = () => {
-      dot.className = '';
+    const sock = ws = new WebSocket(wsUrl());
+    sock.onopen = () => { render(); refreshStatus(); };
+    sock.onclose = (e) => {
+      if (sock !== ws) return;
+      failPending('connection lost');
+      if (e.code === 4401) { showSignIn(true); return; }
       if (signedOut) return;
-      if (document.hidden) { stat.textContent = 'paused'; return; }  // we dropped it on purpose
-      stat.textContent = 'reconnecting…'; releaseAll(); scheduleReconnect();
-      refreshStatus();   // surfaces a rejected token instead of "reconnecting" forever
+      render();
+      if (document.hidden) return;   // we dropped it on purpose
+      releaseAll(); scheduleReconnect();
+      refreshStatus();   // surfaces a rejected session instead of "reconnecting" forever
     };
-    ws.onerror = () => { try { ws.close(); } catch (_) {} };
-    ws.onmessage = (e) => { try {
+    sock.onerror = () => { try { sock.close(); } catch (_) {} };
+    sock.onmessage = (e) => { try {
       const m = JSON.parse(e.data);
-      if (m.error) stat.textContent = '⚠ ' + m.error;
-      else if (m.linking && !busy) stat.textContent = 'linking…';
-      else if (m.linked) refreshStatus();
-    } catch(_){} };
+      if (m.ref !== undefined && pendingRefs.has(m.ref)) {
+        const p = pendingRefs.get(m.ref);
+        pendingRefs.delete(m.ref);
+        clearTimeout(p.timer);
+        if (m.error) p.reject(new Error(m.error));
+        else p.resolve(m);
+      } else if (m.error) {
+        note(m.error);
+      }
+      if (m.linking || m.linked) refreshStatus();
+    } catch (_) {} };
   }
   function scheduleReconnect() { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 1200); }
-  function send(obj) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }
+  function send(obj) { if (socketOpen()) ws.send(JSON.stringify(obj)); }
+
+  // Send and resolve when the server confirms it, so feedback never claims a
+  // press that did not leave the phone.
+  function sendTracked(obj) {
+    return new Promise((resolve, reject) => {
+      if (!socketOpen()) { reject(new Error('not connected')); return; }
+      const ref = nextRef++;
+      const timer = setTimeout(() => {
+        pendingRefs.delete(ref);
+        reject(new Error('no reply'));
+      }, ACK_TIMEOUT);
+      pendingRefs.set(ref, { resolve, reject, timer });
+      ws.send(JSON.stringify({ ...obj, ref }));
+    });
+  }
+  function pressFeedback(name, promise) {
+    const label = glyph(name);
+    promise.then((m) => {
+      if (m.linking) showSent(label + ' waits for link', 'wait');
+      else { showSent(label + ' sent', 'ok'); flash(name); }
+    }).catch((e) => {
+      showSent(label + ' not sent', 'bad');
+      if (e.message !== 'not connected' && e.message !== 'connection lost') note(e.message);
+    });
+  }
+  function sendPress(name) {
+    if (socketOpen() && navigator.vibrate) navigator.vibrate(8);
+    pressFeedback(name, sendTracked({ action: 'press', button: name }));
+  }
 
   // --- status polling ---
   async function refreshStatus() {
+    const seq = ++statusSeq;
+    // A request stuck on a dead network must not stop polling for good.
+    const abort = new AbortController();
+    const abortTimer = setTimeout(() => abort.abort(), STATUS_FETCH_TIMEOUT);
     try {
-      const r = await fetch('/api/status');
-      if (r.status === 401) { showSignIn(); return; }
-      const s = await r.json();
-      linked = !!s.session_ready;
-      dot.className = s.on ? 'on' : 'off';
-      if (!busy) {                          // don't clobber the in-flight state
-        linkBtn.textContent = linked ? 'Unlink' : 'Link';
-        linkBtn.classList.toggle('linked', linked);
-        if (s.linking) stat.textContent = 'linking…';
-        else if (s.reachable === false) stat.textContent = 'console unreachable';
-        else {
-          const base = s.on ? (s.app ? s.app : (s.status || 'on')) : 'rest mode';
-          stat.textContent = base + (s.on ? (linked ? ' · linked' : ' · idle') : '');
-        }
-      }
-    } catch (_) {}
+      const r = await fetch('/api/status', { cache: 'no-store', signal: abort.signal });
+      if (seq !== statusSeq) return;
+      if (r.status === 401) { showSignIn(lastStatus !== null); return; }
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      lastStatus = await r.json();
+      if (seq !== statusSeq) return;
+      serverDown = false;
+    } catch (_) {
+      if (seq !== statusSeq) return;
+      serverDown = true;
+    } finally {
+      clearTimeout(abortTimer);
+    }
+    render();
+    schedulePoll();
   }
 
   // --- resource-friendly lifecycle ---
   // While the page is hidden (phone locked, tab backgrounded) we drop the socket
   // and stop polling so nothing runs in the background; on return we revive
   // instantly. The poll also resurrects a socket that died silently on the wire.
+  function schedulePoll() {
+    clearTimeout(pollTimer);
+    if (!polling || signedOut) return;
+    pollTimer = setTimeout(poll, phase() ? 1500 : 5000);
+  }
   function poll() {
     if (document.hidden) return;
     refreshStatus();
     if (!ws || ws.readyState > 1) connect();   // CLOSING(2)/CLOSED(3) -> reconnect now
   }
-  function startPolling() { if (!pollTimer) pollTimer = setInterval(poll, 5000); }
-  function stopPolling() { clearInterval(pollTimer); pollTimer = null; }
-  function goOnline() { if (signedOut) return; clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling(); }
+  function startPolling() { polling = true; schedulePoll(); }
+  function stopPolling() { polling = false; clearTimeout(pollTimer); }
+  function goOnline() {
+    if (signedOut || document.hidden) return;
+    clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling();
+  }
   function goOffline() {
     if (signedOut) return;
+    cancelRun();
     releaseAll();                 // release held inputs while the socket is still open
     stopPolling();
     clearTimeout(reconnectTimer);
     if (ws) { try { ws.close(); } catch (_) {} }   // onclose sees document.hidden -> no reconnect
-    stat.textContent = 'paused';
+    render();
   }
 
   // --- d-pad menu auto-repeat ---
   // The console only scrolls a menu on a fresh button down-edge, so a held key
   // is a single move. We synthesize repeats client-side (release+press on a
   // timer) for the directional buttons only — face/system buttons stay single-fire.
+  // Repeats only run on a ready session, so nothing piles up during a link.
   const REPEAT = new Set(['UP', 'DOWN', 'LEFT', 'RIGHT']);
   const REPEAT_DELAY = 350, REPEAT_RATE = 110;
   const repeatTimers = {};
@@ -352,6 +670,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (!REPEAT.has(btn) || repeatTimers[btn]) return;
     const to = setTimeout(() => {
       const iv = setInterval(() => {
+        if (!isReady()) return;
         send({ action: 'release', button: btn });
         send({ action: 'press', button: btn });
       }, REPEAT_RATE);
@@ -372,7 +691,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     const btn = el.dataset.btn;
     let down = false;
     const press = (ev) => { ev.preventDefault(); if (down) return; down = true; el.classList.add('active');
-      if (navigator.vibrate) navigator.vibrate(8); flash(btn); send({ action: 'press', button: btn }); startRepeat(btn); };
+      sendPress(btn); startRepeat(btn); };
     const release = () => { if (!down) return; down = false; stopRepeat(btn); el.classList.remove('active'); send({ action: 'release', button: btn }); };
     el.addEventListener('pointerdown', press);
     el.addEventListener('pointerup', release);
@@ -381,6 +700,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
     el.addEventListener('contextmenu', (e) => e.preventDefault());
   }
   document.querySelectorAll('.btn[data-btn]').forEach(bind);
+
+  // Home: on PS5 a short PS press opens the control center and holding it goes
+  // to the home screen, so this button sends a timed hold.
+  const HOME_HOLD_SECONDS = 1.2;
+  const homeBtn = $('home-btn');
+  homeBtn.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    if (homeBtn.classList.contains('active')) return;
+    homeBtn.classList.add('active');
+    setTimeout(() => homeBtn.classList.remove('active'), 200);
+    if (socketOpen() && navigator.vibrate) navigator.vibrate(8);
+    pressFeedback('HOME', sendTracked({ action: 'hold', button: 'PS', duration: HOME_HOLD_SECONDS }));
+  });
+  homeBtn.addEventListener('contextmenu', (e) => e.preventDefault());
 
   // --- analog sticks (touch drag + WASD/IJKL) ---
   function moveNub(side, x, y) {
@@ -391,14 +724,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
     nub.style.transform = 'translate(calc(-50% + ' + (x * R) + 'px), calc(-50% + ' + (y * R) + 'px))';
   }
   const stickDeflected = { left: false, right: false };
+  const stickCancels = [];
   function sendStick(side, x, y) {
     moveNub(side, x, y);
     stickDeflected[side] = x !== 0 || y !== 0;
     send({ action: 'stick', stick: side, x: +x.toFixed(3), y: +y.toFixed(3) });
   }
+  const STICK_INTERVAL = 33;
   function bindStick(el) {
     const side = el.dataset.stick;
-    let active = false, pid = null, cx = 0, cy = 0, R = 1, last = 0;
+    let active = false, pid = null, cx = 0, cy = 0, R = 1, last = 0, trailing = null;
+    const clock = () => ((window.performance && performance.now) ? performance.now() : Date.now());
     const begin = (e) => {
       active = true; pid = e.pointerId;
       try { el.setPointerCapture(pid); } catch (_) {}
@@ -412,15 +748,27 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const dx = e.clientX - cx, dy = e.clientY - cy;
       const dist = Math.hypot(dx, dy), m = Math.min(dist, R), a = Math.atan2(dy, dx);
       const x = dist ? Math.cos(a) * m / R : 0, y = dist ? Math.sin(a) * m / R : 0;
-      const now = (window.performance && performance.now) ? performance.now() : Date.now();
-      if (now - last > 33) { last = now; sendStick(side, x, y); } else { moveNub(side, x, y); }
+      const wait = STICK_INTERVAL - (clock() - last);
+      clearTimeout(trailing); trailing = null;
+      if (wait <= 0) { last = clock(); sendStick(side, x, y); return; }
+      moveNub(side, x, y);
+      // Throttled: make sure the final position of a fast flick still goes out.
+      trailing = setTimeout(() => {
+        trailing = null;
+        if (active) { last = clock(); sendStick(side, x, y); }
+      }, wait);
+    };
+    const stop = () => {
+      active = false; clearTimeout(trailing); trailing = null;
+      el.classList.remove('active');
+      try { el.releasePointerCapture(pid); } catch (_) {}
     };
     const end = () => {
       if (!active) return;
-      active = false; el.classList.remove('active');
-      try { el.releasePointerCapture(pid); } catch (_) {}
+      stop();
       sendStick(side, 0, 0);
     };
+    stickCancels.push(() => { if (active) stop(); });
     el.addEventListener('pointerdown', (e) => { e.preventDefault(); begin(e); });
     el.addEventListener('pointermove', drag);
     el.addEventListener('pointerup', end);
@@ -450,105 +798,344 @@ INDEX_HTML = r"""<!DOCTYPE html>
     Enter: 'CROSS', Backspace: 'CIRCLE', Tab: 'PS',
   };
   const held = new Set();
-  const btnEl = (name) => document.querySelector('.btn[data-btn="' + name + '"]');
+  const btnEls = (name) => document.querySelectorAll('.btn[data-btn="' + name + '"]');
+  const keysDisabled = () => signedOut || editor.classList.contains('show');
+  function releaseKeyboard() {
+    held.forEach((key) => {
+      const b = KEYMAP[key];
+      stopRepeat(b);
+      btnEls(b).forEach((el) => el.classList.remove('active'));
+      send({ action: 'release', button: b });
+    });
+    held.clear();
+    const sides = new Set();
+    stickHeld.forEach((key) => sides.add(STICK_KEYS[key][0]));
+    stickHeld.clear();
+    sides.forEach(recomputeStick);
+  }
   window.addEventListener('keydown', (e) => {
-    if (signedOut) return;              // typing in the sign-in form
-    const sk = STICK_KEYS[e.key.toLowerCase()];
+    if (keysDisabled()) return;         // typing in a form
+    if (e.key === 'Escape' && run) { e.preventDefault(); cancelRun(); return; }
+    // Browser shortcuts stay with the browser. macOS also withholds the letter's
+    // keyup while Cmd is down, so let go of anything held rather than stick.
+    if (e.ctrlKey || e.metaKey || e.altKey) { releaseKeyboard(); return; }
+    const key = e.key || '';
+    const sk = STICK_KEYS[key.toLowerCase()];
     if (sk) {
       e.preventDefault();
-      if (e.repeat || stickHeld.has(e.key.toLowerCase())) return;
-      stickHeld.add(e.key.toLowerCase());
+      if (e.repeat || stickHeld.has(key.toLowerCase())) return;
+      stickHeld.add(key.toLowerCase());
       recomputeStick(sk[0]);
       return;
     }
-    const b = KEYMAP[e.key];
+    const b = KEYMAP[key];
     if (!b) return;
     e.preventDefault();                 // stop Backspace=back, arrows=scroll
-    if (e.repeat || held.has(e.key)) return;   // OS key-repeat ignored; our timer drives it
-    held.add(e.key);
-    const el = btnEl(b); if (el) el.classList.add('active');
-    flash(b);
-    send({ action: 'press', button: b });
+    if (e.repeat || held.has(key)) return;   // OS key-repeat ignored; our timer drives it
+    held.add(key);
+    btnEls(b).forEach((el) => el.classList.add('active'));
+    sendPress(b);
     startRepeat(b);
   });
   window.addEventListener('keyup', (e) => {
-    if (signedOut) return;
-    const stickKey = e.key.toLowerCase();
+    if (keysDisabled()) return;
+    const key = e.key || '';
+    const stickKey = key.toLowerCase();
     const sk = STICK_KEYS[stickKey];
     if (sk) {
-      e.preventDefault();
-      if (stickHeld.delete(stickKey)) recomputeStick(sk[0]);
+      if (stickHeld.delete(stickKey)) { e.preventDefault(); recomputeStick(sk[0]); }
       return;
     }
-    const b = KEYMAP[e.key];
-    if (!b) return;
+    const b = KEYMAP[key];
+    if (!b || !held.delete(key)) return;
     e.preventDefault();
-    held.delete(e.key);
     stopRepeat(b);
-    const el = btnEl(b); if (el) el.classList.remove('active');
+    btnEls(b).forEach((el) => el.classList.remove('active'));
     send({ action: 'release', button: b });
   });
 
   // POST a control endpoint and return the parsed JSON (throws on HTTP/app error).
   async function api(path) {
-    const r = await fetch(path, { method: 'POST' });
-    if (r.status === 401) { showSignIn(); throw new Error('signed out'); }
+    let r;
+    try { r = await fetch(path, { method: 'POST' }); }
+    catch (_) { throw new Error('Server unreachable'); }
+    if (r.status === 401) { showSignIn(true); throw new Error('signed out'); }
     const j = await r.json().catch(() => ({}));
     if (!r.ok || j.error) throw new Error(j.error || ('HTTP ' + r.status));
     return j;
   }
 
-  const wakeBtn = document.getElementById('wake');
-  let wakeBusy = false;
-  wakeBtn.addEventListener('click', async () => {
-    if (wakeBusy) return;
-    wakeBusy = true; wakeBtn.disabled = true; stat.textContent = 'waking…';
-    try { await api('/api/wake'); }
-    catch (e) { stat.textContent = '⚠ ' + e.message; }
-    finally { wakeBusy = false; wakeBtn.disabled = false; refreshStatus(); }
-  });
-
-  // Link/Unlink: awaits the real result, shows progress, can't be spam-clicked.
-  async function setLink(doConnect) {
-    if (busy) return;
-    busy = true;
-    linkBtn.disabled = true;
-    linkBtn.classList.add('busy');
-    linkBtn.textContent = doConnect ? 'Linking…' : 'Unlinking…';
-    stat.textContent = doConnect ? 'linking…' : 'unlinking…';
+  // Wake and Link report through the shared status, so every open page agrees.
+  async function bringUp(path, startPhase) {
+    pendingPhase = startPhase; stopRequested = false;
+    render();
+    setTimeout(refreshStatus, 250);
     try {
-      await api(doConnect ? '/api/connect' : '/api/disconnect');
+      await api(path);
+      return true;
     } catch (e) {
-      stat.textContent = '⚠ ' + e.message;
+      if (!stopRequested && e.message !== 'signed out') note(e.message);
+      return false;
     } finally {
-      busy = false;
-      linkBtn.disabled = false;
-      linkBtn.classList.remove('busy');
-      refreshStatus();
+      pendingPhase = null;
+      await refreshStatus();
     }
   }
-  linkBtn.addEventListener('click', () => setLink(!linked));
+  async function stopBringUp() {
+    stopRequested = true;
+    try { await api('/api/disconnect'); } catch (e) { if (e.message !== 'signed out') note(e.message); }
+    refreshStatus();
+  }
+
+  wakeBtn.addEventListener('click', () => { if (!phase()) bringUp('/api/wake', 'waking'); });
+  linkBtn.addEventListener('click', async () => {
+    if (phase()) { stopBringUp(); return; }
+    if (lastStatus && lastStatus.session_ready) {
+      linkBtn.disabled = true;
+      try { await api('/api/disconnect'); }
+      catch (e) { if (e.message !== 'signed out') note(e.message); }
+      finally { linkBtn.disabled = false; refreshStatus(); }
+      return;
+    }
+    bringUp('/api/connect', 'linking');
+  });
+
+  // --- layout ---
+  const modeBtns = document.querySelectorAll('.modes button');
+  function applyMode(mode) {
+    document.documentElement.dataset.mode = mode;
+    modeBtns.forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.mode === mode)));
+  }
+  modeBtns.forEach((b) => b.addEventListener('click', () => {
+    releaseAll();
+    applyMode(b.dataset.mode);
+    prefSet('mode', b.dataset.mode);
+  }));
+  applyMode(document.documentElement.dataset.mode);
+
+  // --- shortcuts ---
+  const MAX_STEPS = 24, MAX_SHORTCUTS = 12, MAX_NAME = 24;
+  const STEP_GAP = 450, WAIT_STEP = 1000, SETTLE_AFTER_LINK = 1500;
+  const STEPS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE', 'OPTIONS',
+                 'PS', 'HOME', 'L1', 'R1', 'L2', 'R2', 'WAIT'];
+  const STEP_SET = new Set(STEPS);
+  const WAKE_HOME = { name: 'Wake & Home', steps: ['HOME'] };
+
+  function cleanShortcuts(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      if (out.length >= MAX_SHORTCUTS) break;
+      if (!item || typeof item.name !== 'string' || !Array.isArray(item.steps)) continue;
+      const name = item.name.trim().slice(0, MAX_NAME);
+      const steps = item.steps.filter((s) => STEP_SET.has(s)).slice(0, MAX_STEPS);
+      if (name && steps.length) out.push({ name, steps });
+    }
+    return out;
+  }
+  let shortcuts = [];
+  try { shortcuts = cleanShortcuts(JSON.parse(prefGet('shortcuts') || '[]')); } catch (_) {}
+  let editingChips = false, run = null;
+  const chipRow = $('shortcuts'), runbar = $('runbar'), runLabel = $('run-label');
+
+  function chip(label, cls, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'chip' + (cls ? ' ' + cls : '');
+    b.textContent = label;       // user text: never parsed as HTML
+    b.addEventListener('click', onClick);
+    return b;
+  }
+  function renderChips() {
+    chipRow.replaceChildren();
+    if (!editingChips) chipRow.append(chip(WAKE_HOME.name, 'primary', () => runSequence(WAKE_HOME)));
+    shortcuts.forEach((sc, i) => {
+      chipRow.append(chip(sc.name, editingChips ? 'editing' : '', () => {
+        if (editingChips) openEditor(i); else runSequence(sc);
+      }));
+    });
+    if (shortcuts.length < MAX_SHORTCUTS) chipRow.append(chip('+ New', '', () => openEditor(-1)));
+    if (shortcuts.length) {
+      chipRow.append(chip(editingChips ? 'Done' : 'Edit', '', () => { editingChips = !editingChips; renderChips(); }));
+    }
+    chipRow.hidden = !!run;
+    runbar.hidden = !run;
+  }
+
+  const sleep = (ms, me) => new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    me.wakeSleep = () => { clearTimeout(t); resolve(); };
+  });
+
+  async function runSequence(sc) {
+    if (run || signedOut) return;
+    const me = run = { cancelled: false, linking: false, holding: false, wakeSleep: null };
+    const total = sc.steps.length;
+    runLabel.textContent = sc.name + ' · starting';
+    renderChips();
+    try {
+      if (!isReady()) {
+        runLabel.textContent = sc.name + ' · linking';
+        me.linking = true;
+        const linked = await bringUp('/api/connect', 'linking');
+        me.linking = false;
+        if (!linked || me.cancelled) return;
+        await sleep(SETTLE_AFTER_LINK, me);   // a freshly woken console drops early input
+      }
+      for (let i = 0; i < total && !me.cancelled; i++) {
+        const step = sc.steps[i];
+        runLabel.textContent = sc.name + ' · ' + (i + 1) + '/' + total + ' ' + glyph(step);
+        if (step === 'WAIT') { await sleep(WAIT_STEP, me); continue; }
+        const hold = step === 'HOME';
+        const message = hold
+          ? { action: 'hold', button: 'PS', duration: HOME_HOLD_SECONDS }
+          : { action: 'tap', buttons: [step] };
+        const reply = await sendTracked(message);
+        if (reply.linking) throw new Error('session dropped');
+        showSent(glyph(step) + ' sent', 'ok');
+        me.holding = hold;
+        await sleep((hold ? HOME_HOLD_SECONDS * 1000 : 0) + STEP_GAP, me);
+        me.holding = false;
+      }
+      if (me.cancelled) return;
+      showSent(sc.name + ' done', 'ok');
+    } catch (e) {
+      if (!me.cancelled && e.message !== 'signed out') {
+        showSent(sc.name + ' stopped', 'bad');
+        note(e.message);
+      }
+    } finally {
+      if (run === me) run = null;
+      renderChips();
+    }
+  }
+
+  function cancelRun() {
+    const me = run;
+    if (!me || me.cancelled) return;
+    me.cancelled = true;
+    if (me.wakeSleep) me.wakeSleep();
+    if (me.holding) send({ action: 'release', button: 'PS' });
+    if (me.linking) stopBringUp();
+    showSent('Cancelled', 'wait');
+  }
+  $('run-cancel').addEventListener('click', cancelRun);
+
+  // --- shortcut editor ---
+  const editor = $('editor'), scName = $('sc-name'), scSeq = $('sc-seq'), scCount = $('sc-count');
+  let draft = [], editIndex = -1;
+  STEPS.forEach((step) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = step === 'WAIT' ? 'Wait' : glyph(step);
+    b.setAttribute('aria-label', 'Add ' + glyph(step));
+    b.addEventListener('click', () => { if (draft.length < MAX_STEPS) { draft.push(step); renderDraft(); } });
+    $('sc-palette').append(b);
+  });
+  function renderDraft() {
+    scSeq.replaceChildren();
+    if (!draft.length) {
+      const empty = document.createElement('em');
+      empty.textContent = 'Tap buttons below to add steps.';
+      scSeq.append(empty);
+    }
+    draft.forEach((step) => {
+      const s = document.createElement('span');
+      s.textContent = glyph(step);
+      scSeq.append(s);
+    });
+    scSeq.scrollTop = scSeq.scrollHeight;
+    scCount.textContent = draft.length + ' / ' + MAX_STEPS + ' steps';
+    $('sc-save').disabled = !draft.length || !scName.value.trim();
+  }
+  function openEditor(index) {
+    releaseAll();
+    editIndex = index;
+    const sc = shortcuts[index];
+    draft = sc ? sc.steps.slice() : [];
+    scName.value = sc ? sc.name : '';
+    $('sc-title').textContent = sc ? 'Edit shortcut' : 'New shortcut';
+    $('sc-delete').hidden = !sc;
+    editor.classList.add('show');
+    renderDraft();
+  }
+  function closeEditor() { editor.classList.remove('show'); }
+  function persistShortcuts() {
+    if (!prefSet('shortcuts', JSON.stringify(shortcuts))) note('Could not save in this browser');
+    if (!shortcuts.length) editingChips = false;
+    renderChips();
+  }
+  scName.addEventListener('input', renderDraft);
+  $('sc-undo').addEventListener('click', () => { draft.pop(); renderDraft(); });
+  $('sc-clear').addEventListener('click', () => { draft = []; renderDraft(); });
+  $('sc-close').addEventListener('click', closeEditor);
+  $('sc-delete').addEventListener('click', () => {
+    if (editIndex >= 0) shortcuts.splice(editIndex, 1);
+    closeEditor();
+    persistShortcuts();
+  });
+  $('sc-save').addEventListener('click', () => {
+    const [clean] = cleanShortcuts([{ name: scName.value, steps: draft }]);
+    if (!clean) return;
+    if (editIndex >= 0) shortcuts[editIndex] = clean;
+    else if (shortcuts.length < MAX_SHORTCUTS) shortcuts.push(clean);
+    closeEditor();
+    persistShortcuts();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && editor.classList.contains('show')) { e.stopPropagation(); closeEditor(); }
+  });
 
   // --- sign-in ---
-  const signin = document.getElementById('signin');
-  const signinToken = document.getElementById('signin-token');
-  const signinError = document.getElementById('signin-error');
-  const signinSubmit = document.getElementById('signin-submit');
-  function showSignIn() {
+  const signin = $('signin'), signinToken = $('signin-token');
+  const signinError = $('signin-error'), signinSubmit = $('signin-submit');
+  const signinToggle = $('signin-toggle');
+  let lockTimer = null;
+  function showSignIn(expired) {
     if (signedOut) return;
+    cancelRun();
     releaseAll();
     signedOut = true;
     stopPolling();
     clearTimeout(reconnectTimer);
+    failPending('signed out');
     if (ws) { try { ws.close(); } catch (_) {} }
-    dot.className = '';
-    stat.textContent = 'signed out';
+    closeEditor();
+    signinError.textContent = expired ? 'Your session ended. Sign in again.' : '';
     signin.classList.add('show');
+    render();
     signinToken.focus();
   }
-  document.getElementById('signin-form').addEventListener('submit', async (e) => {
+  function lockSignIn(seconds) {
+    let left = seconds;
+    clearInterval(lockTimer);
+    const tick = () => {
+      if (left <= 0) {
+        clearInterval(lockTimer); lockTimer = null;
+        signinSubmit.disabled = false;
+        signinError.textContent = '';
+        return;
+      }
+      signinSubmit.disabled = true;
+      signinError.textContent = 'Too many attempts. Try again in ' +
+        (left > 60 ? Math.ceil(left / 60) + ' min.' : left + ' s.');
+      left -= 1;
+    };
+    tick();
+    lockTimer = setInterval(tick, 1000);
+  }
+  signinToggle.addEventListener('click', () => {
+    const show = signinToken.type === 'password';
+    signinToken.type = show ? 'text' : 'password';
+    signinToggle.textContent = show ? 'Hide' : 'Show';
+    signinToggle.setAttribute('aria-pressed', String(show));
+    signinToken.focus();
+  });
+  $('signin-form').addEventListener('submit', async (e) => {
     e.preventDefault();
+    if (lockTimer) return;
     signinSubmit.disabled = true;
+    signinSubmit.textContent = 'Signing in…';
     signinError.textContent = '';
     try {
       const r = await fetch('/api/login', {
@@ -558,26 +1145,32 @@ INDEX_HTML = r"""<!DOCTYPE html>
       });
       if (r.ok) {
         signinToken.value = '';
+        signinToken.type = 'password';
+        signinToggle.textContent = 'Show';
+        signinToggle.setAttribute('aria-pressed', 'false');
         signedOut = false;
+        serverDown = false;
+        lastStatus = null;
         signin.classList.remove('show');
         goOnline();
+        render();
       } else if (r.status === 429) {
-        const wait = parseInt(r.headers.get('Retry-After'), 10);
-        signinError.textContent = 'Too many attempts. Try again in ' +
-          (wait > 60 ? Math.ceil(wait / 60) + ' min.' : (wait || 60) + ' s.');
+        lockSignIn(parseInt(r.headers.get('Retry-After'), 10) || 60);
       } else {
         signinError.textContent = r.status === 401 ? 'That token is not valid.' : 'Sign-in failed (HTTP ' + r.status + ').';
       }
     } catch (_) {
       signinError.textContent = 'Cannot reach the server.';
     } finally {
-      signinSubmit.disabled = false;
+      signinSubmit.textContent = 'Sign in';
+      if (!lockTimer) signinSubmit.disabled = false;
     }
   });
-  document.getElementById('logout').addEventListener('click', async () => {
+  $('logout').addEventListener('click', async () => {
+    cancelRun();
     releaseAll();
     try { await fetch('/api/logout', { method: 'POST' }); } catch (_) {}
-    showSignIn();
+    showSignIn(false);
   });
 
   // Safety: if the page is hidden/blurred or the socket drops mid-press, make
@@ -586,7 +1179,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     Object.keys(repeatTimers).forEach(stopRepeat);
     held.forEach((key) => {
       const b = KEYMAP[key];
-      if (b) { const el = btnEl(b); if (el) el.classList.remove('active'); send({ action: 'release', button: b }); }
+      if (b) { btnEls(b).forEach((el) => el.classList.remove('active')); send({ action: 'release', button: b }); }
     });
     held.clear();
     document.querySelectorAll('.btn.active').forEach((el) => {
@@ -594,7 +1187,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (el.dataset.btn) send({ action: 'release', button: el.dataset.btn });
     });
     stickHeld.clear();
-    document.querySelectorAll('.stick.active').forEach((el) => el.classList.remove('active'));
+    stickCancels.forEach((cancel) => cancel());
     // Only recenter a stick that is actually deflected: an idle page must send
     // nothing, or losing focus would count as input and wake/link the console.
     ['left', 'right'].forEach((side) => { if (stickDeflected[side]) sendStick(side, 0, 0); });
@@ -603,6 +1196,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   window.addEventListener('focus', goOnline);     // refocused: make sure we're live again
   document.addEventListener('visibilitychange', () => { if (document.hidden) goOffline(); else goOnline(); });
   window.addEventListener('pageshow', goOnline);  // bfcache restore (back/forward, PWA resume)
+  // iOS ignores user-scalable=no, so block the pinch gesture directly.
+  document.addEventListener('gesturestart', (e) => e.preventDefault());
 
   // Register the service worker only in a secure context (HTTPS / localhost),
   // e.g. behind Tailscale Serve. Over plain HTTP this is a no-op.
@@ -610,6 +1205,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     navigator.serviceWorker.register('/sw.js').catch(() => {});
   }
 
+  renderChips();
+  render();
   goOnline();
 })();
 </script>

@@ -90,6 +90,7 @@ class PS5Service:
         self._lock = asyncio.Lock()
         self._status_lock = asyncio.Lock()
         self._bringup: Optional[asyncio.Future] = None
+        self._phase = "linking"
         self._answered = False
         self._status_misses = 0
         # Who is holding what. ``None`` is a REST caller; WebSocket clients pass
@@ -113,6 +114,11 @@ class PS5Service:
     def linking(self) -> bool:
         """True while a wake or link is in progress."""
         return self._active_bringup() is not None
+
+    @property
+    def phase(self) -> str | None:
+        """``"waking"`` or ``"linking"`` during a bring-up, otherwise None."""
+        return self._phase if self.linking else None
 
     @property
     def reachable(self) -> bool:
@@ -187,11 +193,16 @@ class PS5Service:
         if self.device.is_on:
             return
         _LOGGER.info("Console is in rest mode; sending wakeup")
-        self.device.wakeup(user=self.user)  # quick DDP packet
-        if not await self.device.async_wait_for_wakeup(self.wake_timeout):
-            raise PS5Error("Timed out waiting for the console to wake.")
+        previous, self._phase = self._phase, "waking"
+        try:
+            self.device.wakeup(user=self.user)  # quick DDP packet
+            if not await self.device.async_wait_for_wakeup(self.wake_timeout):
+                raise PS5Error("Timed out waiting for the console to wake.")
+        finally:
+            self._phase = previous
 
     async def _wake_flow(self) -> None:
+        self._phase = "waking"
         with _library_errors("wake the console"):
             if not await self._poll_status():
                 raise self._unreachable_error()
@@ -199,6 +210,7 @@ class PS5Service:
             await self._poll_status()
 
     async def _link_flow(self, wake: bool) -> None:
+        self._phase = "linking"
         try:
             with _library_errors("link to the console"):
                 # Drop any dead session and refresh status (also populates the
@@ -439,6 +451,7 @@ class PS5Service:
             "user": self.user,
             "reachable": reachable,
             "linking": self.linking,
+            "phase": self.phase,
             "on": reachable and self.device.is_on,
             "status": self.device.status_name if reachable else "unreachable",
             "app": self.device.app_name if reachable else None,

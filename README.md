@@ -158,6 +158,24 @@ Remote Play session open 24/7. It links only when you use it:
 
 ### Web UI controls
 
+**Two layouts.** Phones open in **Remote**, a one-handed TV remote; other devices
+open in **Gamepad**. The switch at the top is remembered per browser.
+
+**TV remote.** A large D-pad with OK (✕), plus Back (○), Home, Menu (a short PS
+press, which opens the control center) and Options. Home holds the PS button for
+1.2 s. Remote Play only carries controller input, so the media row sends ordinary
+buttons (✕, L1, R1, L2, R2) and what they do depends on the app. Volume and TV
+power are not available.
+
+**Shortcuts.** *Wake & Home* links (waking the console if needed) and goes to the
+home screen. **+ New** saves your own button sequence in this browser: up to 12
+shortcuts of up to 24 steps, including 1-second waits. Tap **Cancel** or press
+`Esc` to stop a running one; it also stops if the page is hidden.
+
+**Status.** The bar shows waking (about 24 s), linking, ready, offline or signed
+out. A press reads *sent* only after the server confirms it, and *not sent* if it
+never got there.
+
 **Touch.** Tap or hold any button; the D-pad **auto-repeats** while held so menus
 keep scrolling. Drag either thumbstick — it springs back to center on release.
 
@@ -170,10 +188,13 @@ keep scrolling. Drag either thumbstick — it springs back to center on release.
 | `I` `J` `K` `L` | right stick |
 | Enter | CROSS (✕) |
 | Backspace | CIRCLE (○) |
-| Tab | PS (home) |
+| Tab | PS |
+| Esc | stop a running shortcut |
 
-> `Tab` maps to PS because browsers reserve `Esc` (it exits fullscreen/PWA), so
-> an `Esc` keypress never reaches the page.
+Key combinations with Ctrl, Cmd or Alt are left to the browser.
+
+> `Tab` maps to PS because browsers reserve `Esc` in fullscreen, where it exits
+> fullscreen instead of reaching the page.
 
 **Install to home screen.** A web-app manifest + icon are served, so you can add
 the remote to your phone's home screen and launch it full-screen. It becomes a
