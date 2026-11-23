@@ -6,6 +6,9 @@
 #    from source in the build stage (gcc + headers); the runtime stage stays slim.
 #  - Alpine's gcc 14 makes -Wint-conversion fatal, which breaks netifaces'
 #    gateways() on musl; CFLAGS below demotes it (we never call gateways()).
+#  - Dependencies install from requirements.lock with hashes verified. The build
+#    backend comes from requirements-build.lock, so the compile is pinned too.
+#    Regenerate both with scripts/lock.sh.
 #  - Lower friction alternative if you don't need Alpine: python:3.13-slim
 #    (Debian) — older gcc compiles netifaces with no CFLAGS workaround.
 
@@ -13,14 +16,20 @@
 FROM python:3.13-alpine AS build
 RUN apk add --no-cache gcc musl-dev libffi-dev
 WORKDIR /app
-COPY pyproject.toml ./
-COPY ps5rmtctl ./ps5rmtctl
+COPY requirements.lock requirements-build.lock ./
 # Alpine's gcc 14 turns -Wint-conversion into a hard error, which breaks
 # netifaces' glibc-shaped gateways() on musl. We don't use gateways(), so demote
 # it back to a warning and let the (used) interface-enumeration code build.
 RUN python -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --upgrade pip wheel \
- && CFLAGS="-Wno-int-conversion" /opt/venv/bin/pip install --no-cache-dir .
+ && /opt/venv/bin/pip install --no-cache-dir --require-hashes -r requirements-build.lock \
+ && CFLAGS="-Wno-int-conversion" /opt/venv/bin/pip install --no-cache-dir \
+      --require-hashes --no-build-isolation -r requirements.lock
+# Dependencies are already installed, so only the app itself is added here.
+COPY pyproject.toml ./
+COPY ps5rmtctl ./ps5rmtctl
+RUN /opt/venv/bin/pip install --no-cache-dir --no-deps --no-build-isolation . \
+ && /opt/venv/bin/pip uninstall -y setuptools \
+ && /opt/venv/bin/pip check
 
 # ---- runtime stage ---------------------------------------------------------
 FROM python:3.13-alpine AS runtime

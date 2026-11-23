@@ -5,14 +5,14 @@ built on Sony's **PS Remote Play** protocol via
 [`pyremoteplay`](https://github.com/ktnrg45/pyremoteplay).
 
 Emulates the buttons you'd press on a DualSense — D-pad, face buttons,
-shoulders/triggers, PS/home, OPTIONS — from your Mac's terminal. No controller
-hardware and no video decoding involved.
+shoulders/triggers, PS/home, OPTIONS — from a terminal or a phone-friendly web
+remote. No controller hardware and no video decoding involved.
 
 ## Why Remote Play (and not Bluetooth)
 
 Impersonating a DualSense over Bluetooth requires defeating Sony's controller
 authentication (only partially reverse-engineered) and a Bluetooth-peripheral
-mode macOS doesn't cleanly expose. Remote Play is the supported, working path:
+mode most computers don't cleanly expose. Remote Play is the supported, working path:
 it carries controller input to the console over the network, and the console
 can even be woken from rest mode.
 
@@ -20,7 +20,7 @@ can even be woken from rest mode.
 
 - A PS5 with **Remote Play enabled** (Settings → System → Remote Play).
 - A PSN account (used once to mint credentials).
-- The Mac and PS5 on the same network.
+- The machine running this and the PS5 on the same network.
 - Python 3.12 or newer (3.13 recommended). `netifaces` is compiled during
   install on macOS and Linux, so a C compiler must be available.
 
@@ -197,17 +197,20 @@ Key combinations with Ctrl, Cmd or Alt are left to the browser.
 > fullscreen instead of reaching the page.
 
 **Install to home screen.** A web-app manifest + icon are served, so you can add
-the remote to your phone's home screen and launch it full-screen. It becomes a
-true installable PWA (with an offline service worker) when reached over
-**HTTPS** — e.g. via `tailscale serve`; over plain HTTP the service worker stays
-disabled and it's a normal "Add to Home Screen" shortcut.
+the remote to your phone's home screen and launch it full-screen. It becomes an
+installable PWA when reached over **HTTPS** (a reverse proxy or `tailscale serve`);
+over plain HTTP it's a normal "Add to Home Screen" shortcut. The remote always
+needs a live connection to the server. Sign-in is a cookie, so an installed app
+may ask for the token once, because iOS keeps its storage separate from Safari.
 
-**API** (token via `Authorization: Bearer <t>` header):
+**API** (token via `Authorization: Bearer <t>` header). `GET /api/buttons` needs
+no token and is what the Docker healthcheck calls, so it also suits uptime monitors:
 
 | Method | Path | Body | Purpose |
 |---|---|---|---|
 | POST | `/api/login` | `{"token":"..."}` | browser sign-in (sets the cookie) |
 | POST | `/api/logout` | | end this browser's session |
+| GET | `/api/buttons` | | valid button names (no auth) |
 | GET | `/api/status` | | console + session state |
 | POST | `/api/connect` / `/api/disconnect` | | link / release the session |
 | POST | `/api/tap` | `{"buttons":["down","cross"]}` | tap a sequence |
@@ -222,9 +225,9 @@ messages) for low latency. If a client disconnects mid-press (phone locks,
 network blips, tab closes), the server releases what that client was holding and
 leaves other clients' input alone, so nothing stays stuck down on the console.
 Input sent while the session is still linking is not queued: the press that
-started the link is applied once it is up, and the rest are dropped. When the page is backgrounded
-(phone locked / tab hidden) it drops the socket and stops polling to save
-resources, then reconnects and refreshes instantly when you return to it.
+started the link is applied once it is up, and the rest are dropped. When the
+page is backgrounded (phone locked / tab hidden) it drops the socket and stops
+polling to save resources, then reconnects and refreshes when you return to it.
 
 > Button holds and stick positions persist on the console until changed, so each
 > input is a single packet — no continuous streaming thread is needed. Menu
@@ -241,7 +244,7 @@ MSVC build tools:
 
 1. Install **Python 3.13, 64-bit** and the **Visual Studio C++ Build Tools**.
 2. `py -3.13 -m venv .venv && .venv\Scripts\pip install -e .`
-3. Copy `~/.pyremoteplay/.profile.json` (from the Mac) to
+3. Copy `~/.pyremoteplay/.profile.json` (from the machine you set up) to
    `%USERPROFILE%\.pyremoteplay\.profile.json` — or run `login` + `register` there.
 4. `.venv\Scripts\python -m ps5rmtctl --host <console-ip> --user <psn-online-id> serve --bind <tailscale-ip>`
 5. Allow Python through Windows Firewall on the chosen port (private networks).
@@ -254,7 +257,7 @@ MSVC build tools:
 
 ### Docker (Alpine)
 
-A `Dockerfile` (Alpine, ~176 MB) and `docker-compose.yml` are included.
+A `Dockerfile` (Alpine, about 160 MB) and `docker-compose.yml` are included.
 
 ```bash
 # your host/user/token go in .env (gitignored)
@@ -264,14 +267,79 @@ mkdir -p data/.pyremoteplay && cp ~/.pyremoteplay/.profile.json data/.pyremotepl
 docker compose up -d --build
 ```
 
-Open `http://<docker-host>:8645/` and sign in with the token.
+The port is published on the Docker host's localhost by default, so open
+`http://127.0.0.1:8645/` there and sign in with the token. To reach it from other
+devices, put an HTTPS reverse proxy in front (see below), or set
+`PS5RMTCTL_PUBLISH_IP` in `.env` to the host's Tailscale IP.
 
-The port is published on the Docker host's localhost by default. To reach it
-over Tailscale, set `PS5RMTCTL_PUBLISH_IP` in `.env` to the host's Tailscale IP.
+#### Behind an HTTPS reverse proxy
 
-Notes, all verified by building/running the image:
+Point the proxy at `127.0.0.1:8645`. WebSockets must be allowed through. Caddy
+needs no extra options and already sends the `X-Forwarded-*` headers:
 
-- **Python 3.13 base.**
+```
+remote.example.com {
+    reverse_proxy 127.0.0.1:8645
+}
+```
+
+Then tell the server to trust the proxy. With a published port, the proxy's
+connections arrive from the container network's gateway:
+
+```bash
+docker inspect ps5rmtctl \
+  --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
+# add to .env:  PS5RMTCTL_TRUSTED_PROXIES=<that-address>
+docker compose up -d
+```
+
+To confirm it, sign in and run `docker compose logs ps5rmtctl | grep "Signed in"`.
+It should show your device's address rather than the gateway. Recreating the
+Docker network can change the gateway, so check this again if you do.
+
+#### Upgrading an existing deployment
+
+This release changes sign-in. In order:
+
+1. **Check the token length first.** The server now refuses to start with a token
+   under 16 characters. This prints only the length:
+
+   ```bash
+   sed -n 's/^PS5RMTCTL_TOKEN=//p' .env | tr -d '\r\n' | wc -c
+   ```
+
+   If it is below 16, generate a new one and put it in `.env`:
+   `python3 -c "import secrets; print(secrets.token_urlsafe(32))"`.
+2. **Move API clients to the header.** `/api/*` and `/ws` no longer accept
+   `?token=`, so scripts and monitors must send `Authorization: Bearer <token>`.
+   `GET /api/buttons` stays open, so healthchecks keep working unchanged.
+3. **Rebuild and restart:** `git pull && docker compose up -d --build`.
+4. **Behind a proxy, set `PS5RMTCTL_TRUSTED_PROXIES`** as described above.
+5. **Sign in once on each device.** Old `/?token=` bookmarks still sign you in and
+   then redirect to a clean URL. The token the old page kept in browser storage
+   is deleted automatically. Replace any shared link that contains the token.
+
+Your registration in `./data` is not touched. To roll back, check out the previous
+commit and run `docker compose up -d --build`.
+
+#### Repeatable builds
+
+The image installs exact versions from `requirements.lock`, with every download
+verified by hash. `requirements-build.lock` does the same for the tool that
+compiles `netifaces`. Both target Python 3.13 on musl, for x86_64 and aarch64. CI
+fails if they no longer match `pyproject.toml`. After changing dependencies, or to
+take updates (this needs [uv](https://docs.astral.sh/uv/)):
+
+```bash
+scripts/lock.sh            # after editing dependencies; keeps existing pins
+scripts/lock.sh --upgrade  # move everything to the latest versions
+```
+
+The lock covers Python packages only. The `python:3.13-alpine` base image and
+Alpine's compiler packages still follow their tags.
+
+Notes:
+
 - **Alpine/musl + gcc 14** needs `CFLAGS=-Wno-int-conversion` (the Dockerfile
   sets it) because netifaces' unused `gateways()` assumes glibc's `struct
   msghdr`. For zero workarounds, swap the base to `python:3.13-slim` (Debian).
@@ -303,7 +371,8 @@ buttons.py  friendly-name -> canonical-button resolution
 config.py   default host/user/token storage under ~/.ps5rmtctl
 
 Dockerfile, docker-compose.yml   Alpine container deploy (Python 3.13, bridge net)
-.github/workflows/ci.yml         CI: offline tests + ruff on every push / PR
+requirements*.lock, scripts/lock.sh   hashed dependency locks for the image
+.github/workflows/ci.yml         CI: lock check, offline tests + ruff on every push / PR
 ```
 
 Status / registration / wake are synchronous (DDP UDP). The Remote Play session
@@ -317,8 +386,8 @@ manager that connects with **no AV receiver** (blind) and yields a ready
 .venv/bin/python tests/test_offline.py   # no hardware/network needed
 ```
 
-These also run in CI (`.github/workflows/ci.yml`) on every push and pull
-request, alongside `ruff` linting.
+These also run in CI (`.github/workflows/ci.yml`) on Python 3.12, 3.13 and 3.14
+for every pull request and push to `main`, alongside `ruff` and the lock check.
 
 ## Limitations / notes
 

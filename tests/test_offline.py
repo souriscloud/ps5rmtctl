@@ -688,6 +688,79 @@ def test_hung_connect_times_out_and_frees_the_service():
     asyncio.run(scenario())
 
 
+def test_hung_wake_times_out_and_frees_the_service():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _fake_service(on=False)
+    service.wake_timeout = 0.01
+    service.status_timeout = 0.05
+
+    async def hang(timeout):
+        await asyncio.Event().wait()
+
+    device.async_wait_for_wakeup = hang
+
+    async def scenario():
+        try:
+            await asyncio.wait_for(service.wake(), 1)
+        except PS5Error as exc:
+            assert "Timed out" in str(exc)
+        else:
+            raise AssertionError("wake succeeded")
+        assert not service.linking
+
+    asyncio.run(scenario())
+
+
+def _locked_packages(path):
+    """Map package name -> hash count for a pip-compile style lock file."""
+    packages, current = {}, None
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if raw[0].isspace():
+            if line.startswith("--hash=sha256:"):
+                packages[current] += 1
+            continue
+        name, sep, version = line.rstrip(" \\").partition("==")
+        assert sep and version, f"not pinned: {line}"
+        current = name.lower().replace("_", "-")
+        packages[current] = 0
+    return packages
+
+
+def test_lock_files_are_pinned_hashed_and_complete():
+    import tomllib
+    from pathlib import Path
+
+    from packaging.requirements import Requirement
+
+    root = Path(__file__).resolve().parent.parent
+    runtime = _locked_packages(root / "requirements.lock")
+    build = _locked_packages(root / "requirements-build.lock")
+    for name, hashes in {**runtime, **build}.items():
+        assert hashes, f"{name} has no hashes"
+    project = tomllib.loads((root / "pyproject.toml").read_text())["project"]
+    for spec in project["dependencies"]:
+        requirement = Requirement(spec)
+        assert requirement.name.lower().replace("_", "-") in runtime, spec
+    assert "netifaces" in runtime and "setuptools" in build
+
+
+def test_dockerfile_installs_from_the_lock():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+    assert "--require-hashes -r requirements-build.lock" in text
+    assert "--require-hashes --no-build-isolation -r requirements.lock" in text
+    assert 'CFLAGS="-Wno-int-conversion"' in text
+    assert "--no-deps" in text
+    assert "/api/buttons" in text  # the unauthenticated healthcheck
+
+
 def test_library_errors_become_clean_api_errors():
     import asyncio
 

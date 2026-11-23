@@ -196,7 +196,15 @@ class PS5Service:
         previous, self._phase = self._phase, "waking"
         try:
             self.device.wakeup(user=self.user)  # quick DDP packet
-            if not await self.device.async_wait_for_wakeup(self.wake_timeout):
+            # The library's loop only checks its timeout between status polls.
+            try:
+                woke = await asyncio.wait_for(
+                    self.device.async_wait_for_wakeup(self.wake_timeout),
+                    self.wake_timeout + self.status_timeout,
+                )
+            except TimeoutError:
+                woke = False
+            if not woke:
                 raise PS5Error("Timed out waiting for the console to wake.")
         finally:
             self._phase = previous

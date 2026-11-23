@@ -1,0 +1,3 @@
+# Build tools for the Docker image. netifaces has no musl wheel and is compiled
+# from source, so its build backend is pinned too. Regenerate: scripts/lock.sh
+setuptools
