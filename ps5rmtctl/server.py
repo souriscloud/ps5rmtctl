@@ -15,6 +15,9 @@ Endpoints (JSON):
     POST /api/release      {button}                                (auth)
     POST /api/hold         {button, duration?}                     (auth)
     POST /api/stick        {stick:'left'|'right', x, y}            (auth)
+    POST /api/text         {text, submit?, wait?} -> type into the
+                           console's open on-screen keyboard       (auth)
+    POST /api/keyboard     {accept?} -> close that keyboard        (auth)
     GET  /ws               -> WebSocket; low-latency input stream  (auth)
 
 Auth: API clients send ``Authorization: Bearer <token>``. Browsers sign in once
@@ -50,7 +53,7 @@ from .auth import (
 )
 from .buttons import CANONICAL, UnknownButton, resolve
 from .core import PS5Error
-from .service import ConsoleBusy, PS5Service, clamp_unit
+from .service import MAX_KEYBOARD_WAIT, ConsoleBusy, PS5Service, clamp_unit
 from .webui import INDEX_HTML
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,6 +76,7 @@ MAX_PEER_FAILURES = 100
 MAX_HOLD_SECONDS = 30.0
 MAX_TAP_SECONDS = 2.0
 MAX_TAP_BUTTONS = 32
+MAX_TEXT_CHARS = 256
 MAX_WS_REF = 2**53 - 1  # the largest integer a browser can round-trip exactly
 
 
@@ -128,6 +132,24 @@ def _stick_args(data: dict):
     if side not in ("left", "right"):
         raise BadRequest("stick must be 'left' or 'right'")
     return side, data.get("x", 0.0), data.get("y", 0.0)
+
+
+def _flag(data: dict, key: str) -> bool:
+    value = data.get(key, False)
+    if not isinstance(value, bool):
+        raise BadRequest(f"{key} must be true or false")
+    return value
+
+
+def _text_args(data: dict) -> tuple[str, bool, float]:
+    text = data.get("text")
+    if not isinstance(text, str):
+        raise BadRequest("text must be a string")
+    if len(text) > MAX_TEXT_CHARS:
+        raise BadRequest(f"text is limited to {MAX_TEXT_CHARS} characters")
+    if any(ord(c) < 32 for c in text):
+        raise BadRequest("text must be a single line")
+    return text, _flag(data, "submit"), _number(data, "wait", 0.0, MAX_KEYBOARD_WAIT)
 
 
 def _bearer_token(request: web.Request) -> Optional[str]:
@@ -441,6 +463,16 @@ async def handle_stick(request: web.Request) -> web.Response:
     return await _run_action(_service(request).stick(*_stick_args(data)))
 
 
+async def handle_text(request: web.Request) -> web.Response:
+    text, submit, wait = _text_args(await _json_body(request))
+    return await _run_action(_service(request).send_text(text, submit=submit, wait=wait))
+
+
+async def handle_keyboard(request: web.Request) -> web.Response:
+    accept = _flag(await _json_body(request), "accept")
+    return await _run_action(_service(request).close_keyboard(accept=accept))
+
+
 # ---------------------------------------------------------------- PWA assets
 _MANIFEST = {
     "name": "PS5 Remote",
@@ -661,11 +693,31 @@ async def _handle_ws_message(gate: _LinkGate, data: dict) -> dict | None:
         # loop keeps reading (and Unlink keeps working) in the meantime.
         gate.spawn(_run_slow_action(gate, action))
         return None
+    elif action == "text":
+        text, submit, wait = _text_args(data)
+        if wait > 0:
+            # Waiting for the keyboard to open must not stall this client's input.
+            gate.spawn(_run_text(gate, text, submit, wait, _message_ref(data)))
+            return None
+        await service.send_text(text, submit=submit)
+    elif action == "keyboard":
+        await service.close_keyboard(accept=_flag(data, "accept"))
     elif action == "disconnect":
         await service.disconnect()
     else:
         return {"error": f"unknown action: {action!r}"}
     return {"ok": True, "action": action}
+
+
+async def _run_text(gate: _LinkGate, text: str, submit: bool, wait: float, ref: int | None) -> None:
+    try:
+        await gate.service.send_text(text, submit=submit, wait=wait)
+        reply = {"ok": True, "action": "text"}
+    except PS5Error as exc:
+        reply = {"error": str(exc)}
+    if ref is not None:
+        reply["ref"] = ref
+    await gate._send(reply)
 
 
 async def _run_slow_action(gate: _LinkGate, action: str) -> None:
@@ -724,6 +776,13 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     return ws
 
 
+async def _send_quietly(ws: web.WebSocketResponse, message: dict) -> None:
+    try:
+        await ws.send_json(message)
+    except (ConnectionError, RuntimeError):
+        pass
+
+
 def build_app(
     service: PS5Service,
     token: str,
@@ -758,14 +817,28 @@ def build_app(
         web.post("/api/release", handle_release),
         web.post("/api/hold", handle_hold),
         web.post("/api/stick", handle_stick),
+        web.post("/api/text", handle_text),
+        web.post("/api/keyboard", handle_keyboard),
         web.get("/ws", handle_ws),
         web.get("/manifest.webmanifest", handle_manifest),
         web.get("/icon.svg", handle_icon),
         web.get("/sw.js", handle_sw),
     ])
 
+    def _push_keyboard(state: dict) -> None:
+        # Called from the session's network callback: send without blocking it.
+        message = {"keyboard": state}
+        for ws in list(app["websockets"]):
+            if not ws.closed:
+                task = asyncio.ensure_future(_send_quietly(ws, message))
+                app["push_tasks"].add(task)
+                task.add_done_callback(app["push_tasks"].discard)
+
+    app["push_tasks"] = set()
+
     async def _on_startup(app: web.Application):
         app["idle_task"] = asyncio.ensure_future(service.run_idle_watcher())
+        service.keyboard_listeners.append(_push_keyboard)
 
     async def _on_shutdown(app: web.Application):
         # Without this, open sockets hold the process up past Docker's stop
@@ -775,6 +848,8 @@ def build_app(
         await asyncio.gather(*(ws.close(code=1001, message=b"server shutting down") for ws in sockets))
 
     async def _on_cleanup(app: web.Application):
+        if _push_keyboard in service.keyboard_listeners:
+            service.keyboard_listeners.remove(_push_keyboard)
         task = app.get("idle_task")
         if task:
             task.cancel()

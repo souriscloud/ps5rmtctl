@@ -538,7 +538,9 @@ def test_webui_uses_cookie_session():
     assert html.count("localStorage.setItem") == 1
     assert "localStorage.setItem(PREFS + key, value)" in html
     assert "prefSet('mode'" in html and "prefSet('shortcuts'" in html
-    assert html.count("prefSet(") == 3  # the definition plus those two
+    assert html.count("prefSet('shortcuts'") == 2  # saving, and seeding the app shortcuts
+    assert "prefSet('apps-seeded', '1')" in html
+    assert html.count("prefSet(") == 5  # the definition plus those four
     assert "Bearer" not in html and "/ws?token" not in html
     assert 'id="signin-form"' in html and "/api/login" in html and "/api/logout" in html
 
@@ -1412,6 +1414,279 @@ def test_webui_cancel_before_ack_drops_a_queued_step():
     body = html[start:html.index("await waitForRelink(me, sc, wait)", start)]
     assert "e.message === 'no reply') stopBringUp()" in body
     assert "if (me.cancelled) {" in body and "if (reply.linking) stopBringUp();" in body
+
+
+# ------------------------------------------------------------------ keyboard
+class _XorCipher:
+    """Stands in for the session cipher: XOR with the message counter."""
+
+    def __init__(self):
+        self.enc = self.dec = 0
+
+    def encrypt(self, data):
+        self.enc += 1
+        return bytes(b ^ (self.enc & 0xFF) for b in data)
+
+    def decrypt(self, data):
+        self.dec += 1
+        return bytes(b ^ (self.dec & 0xFF) for b in data)
+
+
+class _KbSession(_FakeSession):
+    """A ready session whose control channel goes through ps5rmtctl.keyboard."""
+
+    def __init__(self):
+        from ps5rmtctl import keyboard
+
+        self._cipher = _XorCipher()
+        self.sent = []
+        self.passed = []  # messages handed to the library's own handler
+        self.session_id = b"sid"
+        self._handle = keyboard._handle.__get__(self)
+        self._build_msg = keyboard._build_msg.__get__(self)
+
+    def _send(self, data):
+        self.sent.append(data)
+
+
+def _kb_frame(session, msg_type, payload=b""):
+    """A message as the console sends it, encrypted with the next counter."""
+    import struct
+
+    session._cipher_remote = getattr(session, "_cipher_remote", 0) + (1 if payload else 0)
+    enc = bytes(b ^ (session._cipher_remote & 0xFF) for b in payload)
+    return struct.pack("!IHxx", len(enc), msg_type) + enc
+
+
+def _kb_sent(session):
+    """Decode what the client sent: [(type, plaintext payload)]."""
+    import struct
+
+    out, counter = [], 0
+    for data in session.sent:
+        size, msg_type = struct.unpack_from("!IHxx", data)
+        payload = data[8:]
+        assert len(payload) == size
+        if payload:
+            counter += 1
+            payload = bytes(b ^ (counter & 0xFF) for b in payload)
+        out.append((msg_type, payload))
+    return out
+
+
+def _with_library_handler(session):
+    from ps5rmtctl import keyboard
+
+    original = keyboard._original_handle
+    keyboard._original_handle = lambda self, data: self.passed.append(data)
+    return original
+
+
+def test_keyboard_frames_messages_and_keeps_the_cipher_in_step():
+    import struct
+
+    from ps5rmtctl import keyboard
+
+    session = _KbSession()
+    state = keyboard.attach(session)
+    changes = []
+    state.on_change = lambda st: changes.append(st.as_dict())
+    original = _with_library_handler(session)
+    try:
+        text = b"Stranger"
+        opened = _kb_frame(session, 0x21, bytes(28) + struct.pack("!I", len(text)) + text)
+        session_id = _kb_frame(session, 0x33, b"\x00\x00sid")
+        heartbeat = _kb_frame(session, 0xFE)
+        stream = session_id + heartbeat + opened
+        # Split mid-header and mid-payload, and glue messages together.
+        session._handle(stream[:5])
+        session._handle(stream[5:21])
+        session._handle(stream[21:])
+    finally:
+        keyboard._original_handle = original
+    # The library still sees every other message, one at a time.
+    assert [struct.unpack_from("!H", m, 4)[0] for m in session.passed] == [0x33, 0xFE]
+    assert changes == [{"open": True}] and state.text == "Stranger"
+    # Session id -> keyboard enabled like Chiaki does.
+    assert _kb_sent(session) == [
+        (0x0D, bytes([0, 0, 0, 1, 0, 0, 0x05, 0xAE]) + bytes(8)),
+        (0x20, b"\x01"),
+    ]
+    assert state.enabled and state.buffer == b""
+
+    keyboard.set_text(session, "Netflix")
+    keyboard.close(session, accept=True)
+    sent = _kb_sent(session)[2:]
+    assert sent[0][0] == 0x23
+    header, body = sent[0][1][:0x24], sent[0][1][0x24:]
+    assert struct.unpack("!II8x16xI", header) == (1, 7, 7) and body == b"Netflix"
+    assert sent[1] == (0x25, b"\x00\x00\x00\x00")
+    assert not state.is_open and changes[-1] == {"open": False}
+    # Empty payloads don't use up a cipher step (heartbeats).
+    before = session._cipher.enc
+    session._send(session._build_msg(0x1FE))
+    assert session._cipher.enc == before and session.sent[-1] == struct.pack("!IHxx", 0, 0x1FE)
+
+
+def test_keyboard_text_echo_and_remote_close():
+    import struct
+
+    from ps5rmtctl import keyboard
+
+    session = _KbSession()
+    state = keyboard.attach(session)
+    state.enabled = True
+    original = _with_library_handler(session)
+    try:
+        session._handle(_kb_frame(session, 0x21, bytes(28) + struct.pack("!I", 0)))
+        assert state.is_open and state.text == ""
+        echo = struct.pack("!III4x16x4xI", 1, 0, 3, 3) + b"abc"
+        session._handle(_kb_frame(session, 0x24, echo))
+        assert state.text == "abc"
+        session._handle(_kb_frame(session, 0x22, b"\x00\x00\x00\x00"))
+        assert not state.is_open and state.text == ""
+        # The echo of text we submitted can arrive after we closed it: no reopen.
+        session._handle(_kb_frame(session, 0x24, echo))
+        assert not state.is_open
+        # A short message is ignored rather than crashing the session.
+        session._handle(_kb_frame(session, 0x21, b"\x00"))
+        assert not state.is_open and not session.passed
+    finally:
+        keyboard._original_handle = original
+
+
+def _kb_service():
+    from ps5rmtctl.service import PS5Service
+
+    service = PS5Service("192.0.2.1", "u", idle_timeout=0, enable_keyboard=True)
+    device = service.ps5.device = _FakeDevice(on=True)
+    device.create_session = lambda user, loop=None, receiver=None: setattr(
+        device, "session", _KbSession()
+    ) or device.session
+    return service, device
+
+
+def test_send_text_needs_a_link_and_an_open_keyboard():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+
+    service, device = _kb_service()
+
+    async def scenario():
+        try:
+            await service.send_text("hi")
+        except PS5Error as exc:
+            assert "Not linked" in str(exc)
+        else:
+            raise AssertionError("expected an error without a session")
+        assert device.connects == 0  # text never links or wakes
+        await service.connect()
+        try:
+            await service.send_text("hi")
+        except PS5Error as exc:
+            assert "not open" in str(exc)
+        else:
+            raise AssertionError("expected an error with the keyboard closed")
+        # Opens while we wait: the text goes in and is submitted.
+        state = service._keyboard_state()
+        asyncio.get_running_loop().call_later(0.05, state._set, True, "")
+        result = await service.send_text("Netflix", submit=True, wait=1)
+        assert result == {"text": "Netflix", "submitted": True}
+        assert [t for t, _ in _kb_sent(device.session)] == [0x23, 0x25]
+        assert service.keyboard == {"open": False}
+        # Cancelling (closing) while a text step waits stops it from typing later.
+        waiting = asyncio.ensure_future(service.send_text("late", submit=True, wait=1))
+        await asyncio.sleep(0.02)
+        await service.close_keyboard()
+        state._set(True, "")
+        try:
+            await waiting
+        except PS5Error as exc:
+            assert "cancelled" in str(exc)
+        else:
+            raise AssertionError("a cancelled text step still typed")
+
+    asyncio.run(scenario())
+
+
+def test_keyboard_opening_is_pushed_and_text_works_over_the_api():
+    import asyncio
+
+    service, device = _kb_service()
+
+    async def scenario():
+        await service.connect()
+        state, session = service._keyboard_state(), device.session
+        async with _client(service) as client:
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            ws = await client.ws_connect("/ws", headers=auth)
+            state._set(True, "ab")
+            # Only whether it is open: the text may be a password typed at the TV.
+            assert (await _next_with(ws, "keyboard"))["keyboard"] == {"open": True}
+            status = await (await client.get("/api/status", headers=auth)).json()
+            assert status["keyboard"] == {"open": True} and status["keyboard_enabled"] is True
+
+            await ws.send_json({"action": "text", "text": "abc", "ref": 3})
+            assert (await _next_with(ws, "ref")) == {"ok": True, "action": "text", "ref": 3}
+            for bad in ({"text": 5}, {"text": "a\nb"}, {"text": "x" * 257}, {"text": "a", "submit": "yes"},
+                        {"text": "a", "wait": 99}):
+                r = await client.post("/api/text", json=bad, headers=auth)
+                assert r.status == 400, bad
+            r = await client.post("/api/text", json={"text": "abcd", "submit": True}, headers=auth)
+            assert r.status == 200 and (await r.json())["result"]["submitted"]
+            assert (await _next_with(ws, "keyboard"))["keyboard"]["open"] is False
+            r = await client.post("/api/text", json={"text": "late"}, headers=auth)
+            assert r.status == 502 and "not open" in (await r.json())["error"]
+
+            # A shortcut's text step waits for the keyboard without blocking input.
+            await ws.send_json({"action": "text", "text": "Netflix", "submit": True, "wait": 2, "ref": 9})
+            await ws.send_json({"action": "press", "button": "x", "ref": 10})
+            assert (await _next_with(ws, "ref"))["ref"] == 10
+            state._set(True, "")
+            reply = await _next_with(ws, "ref")
+            assert reply == {"ok": True, "action": "text", "ref": 9}
+            await ws.close()
+        assert [t for t, _ in _kb_sent(session)] == [0x23, 0x23, 0x25, 0x23, 0x25]
+
+    asyncio.run(scenario())
+
+
+def test_keyboard_can_be_turned_off():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+    from ps5rmtctl.service import PS5Service
+
+    service = PS5Service("192.0.2.1", "u", idle_timeout=0)  # off by default
+    service.ps5.device = _FakeDevice(on=True)
+    assert service._status_locked()["keyboard_enabled"] is False
+
+    async def scenario():
+        await service.connect()
+        try:
+            await service.send_text("hi")
+        except PS5Error as exc:
+            assert "turned off" in str(exc)
+        else:
+            raise AssertionError("expected an error")
+
+    asyncio.run(scenario())
+
+
+def test_webui_has_text_entry_and_app_shortcuts():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    assert 'id="typebar"' in html and "applyKeyboard(m.keyboard)" in html
+    assert "action: 'text', text: typeInput.value, submit: true" in html
+    assert "document.activeElement === typeInput" in html  # typing never drives the d-pad
+    for app in ("'Netflix'", "'YouTube'", "'Disney+'"):
+        assert app in html
+    assert "STEP_SET.has(s) || validTextStep(s)" in html and "prefGet('apps-seeded')" in html
+    # App shortcuts search by name, so they only appear when the server can type.
+    assert "lastStatus.keyboard_enabled && !keyboardEnabled" in html
+    assert html.count("seedAppShortcuts()") == 2
+    assert "if (me.texting) send({ action: 'keyboard', accept: false })" in html
 
 
 def _run():

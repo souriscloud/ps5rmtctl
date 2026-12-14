@@ -176,8 +176,26 @@ power are not available.
 
 **Shortcuts.** *Wake & Home* links (waking the console if needed) and goes to the
 home screen. **+ New** saves your own button sequence in this browser: up to 12
-shortcuts of up to 24 steps, including 1-second waits. Tap **Cancel** or press
-`Esc` to stop a running one; it also stops if the page is hidden.
+shortcuts of up to 24 steps, including 1-second waits and text to type
+(**Add text**). Tap **Cancel** or press `Esc` to stop a running one; it also stops
+if the page is hidden.
+
+**App shortcuts.** Remote Play can't launch an app directly, so *Netflix*,
+*YouTube* and *Disney+* are ordinary shortcuts, added once per browser when the
+server has typing turned on (they search by name): Home,
+then up to the top bar and right to Search, type the app's name, and open the
+first result. If your home screen differs, tap **Edit** and adjust the steps, or
+delete the ones you don't use.
+
+**Typing** (experimental, off by default: start the server with `--keyboard` or
+set `PS5RMTCTL_KEYBOARD=1`). When the PS5 opens its on-screen keyboard (a search box, a login
+field), a text bar slides up on every open page. Type there and the text appears
+on the TV as you go; **Send** or Enter submits it, ✕ or `Esc` cancels. On a
+computer the bar takes focus, so you can just start typing. The console's
+current text is never sent to pages, since it may be a password typed at the TV.
+Turning this on may hand the console's keyboard to the remote while a session
+is linked; if that gets in the way of typing with a controller, unlink, or turn
+it off again.
 
 **Status.** The bar shows waking (about 24 s), linking, ready, offline or signed
 out. A press reads *sent* only after the server confirms it, and *not sent* if it
@@ -197,6 +215,8 @@ keep scrolling. Drag either thumbstick — it springs back to center on release.
 | Backspace | CIRCLE (○) |
 | Tab | PS |
 | Esc | stop a running shortcut |
+
+While the PS5 keyboard is open, keys go into the text bar instead.
 
 Key combinations with Ctrl, Cmd or Alt are left to the browser.
 
@@ -225,6 +245,8 @@ no token and is what the Docker healthcheck calls, so it also suits uptime monit
 | POST | `/api/stick` | `{"stick":"left","x":0,"y":-1}` | set an analog stick (x/y in −1..1) |
 | POST | `/api/hold` | `{"button":"r2","duration":2}` | press+wait+release |
 | POST | `/api/wake` | | wake from rest |
+| POST | `/api/text` | `{"text":"Netflix","submit":true,"wait":5}` | type into the open PS5 keyboard (`wait`: seconds to wait for it to open, max 10) |
+| POST | `/api/keyboard` | `{"accept":false}` | close the PS5 keyboard (accept submits, else cancel) |
 | GET | `/ws` | (WebSocket) | low-latency input stream |
 
 The web UI drives everything over the WebSocket (`press` / `release` / `stick`
@@ -371,6 +393,7 @@ Notes:
 cli.py      argparse front-end, interactive raw-key remote, `serve` command
 core.py     PS5 class: status / register / wake / one-shot async session + tap/hold
 service.py  PS5Service: warm, self-healing, on-demand session for the daemon
+keyboard.py remote on-screen keyboard; fixes pyremoteplay's control-channel framing
 server.py   aiohttp REST + WebSocket API, sign-in, Origin checks, idle auto-release
 auth.py     session cookies, login rate limit, trusted-proxy + Origin helpers
 webui.py    self-contained touch web UI served at /
@@ -405,5 +428,7 @@ for every pull request and push to `main`, alongside `ruff` and the lock check.
   the `serve` daemon (warm, on-demand session) + web UI.
 - Phone control is the `serve` web UI over your network/Tailscale — no native
   app or Swift protocol re-port needed.
-- No on-screen-keyboard text entry yet: pyremoteplay 0.7.6 doesn't implement the
-  PS5 OSK channel, so you can't type into text fields from the remote.
+- Text entry uses the Remote Play keyboard messages (layout from Chiaki).
+  pyremoteplay 0.7.6 only names them, so `keyboard.py` adds them and patches the
+  library's control channel: it now frames messages, encrypts the payloads it
+  sends, and advances the cipher only for messages that carry a payload.

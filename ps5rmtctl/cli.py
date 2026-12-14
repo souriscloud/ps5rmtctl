@@ -267,7 +267,10 @@ def cmd_serve(args) -> int:
         trusted_proxies = TrustedProxies(spec)
     except ValueError as exc:
         raise PS5Error(str(exc)) from None
-    service = PS5Service(host, user, idle_timeout=args.idle_timeout)
+    keyboard = args.keyboard
+    if keyboard is None:
+        keyboard = os.environ.get("PS5RMTCTL_KEYBOARD", "0").strip().lower() in ("1", "true", "yes", "on")
+    service = PS5Service(host, user, idle_timeout=args.idle_timeout, enable_keyboard=keyboard)
     print(f"PS5 control server  (user '{user}' -> console {host})")
     print(f"  bind:   http://{args.bind}:{args.port}/")
     print(f"  open:   http://<server-ip>:{args.port}/ and sign in with the API token")
@@ -473,6 +476,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "(else env PS5RMTCTL_TRUSTED_PROXIES; default: none)")
     sp.add_argument("--idle-timeout", type=float, default=120.0,
                     help="Seconds of inactivity before auto-releasing the session (0 = never)")
+    kb = sp.add_mutually_exclusive_group()
+    kb.add_argument("--keyboard", dest="keyboard", action="store_true", default=None,
+                    help="Type into the console's on-screen keyboard from the web UI "
+                         "(else env PS5RMTCTL_KEYBOARD=1; default: off, experimental)")
+    kb.add_argument("--no-keyboard", dest="keyboard", action="store_false")
     sp.set_defaults(func=cmd_serve)
 
     return p

@@ -285,6 +285,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
   #sc-delete { color:var(--bad); }
   #sc-save { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
 
+  /* text entry: shown while the console's on-screen keyboard is open */
+  .typebar { position:fixed; z-index:6; left:0; right:0; bottom:0; display:none; gap:8px; align-items:center;
+    padding:10px calc(env(safe-area-inset-right) + 12px) calc(env(safe-area-inset-bottom) + 10px)
+      calc(env(safe-area-inset-left) + 12px);
+    background:rgba(7,7,12,.94); border-top:1px solid var(--glass-brd);
+    backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px); }
+  .typebar.show { display:flex; }
+  .typebar input { flex:1; min-width:0; min-height:46px; padding:10px 13px; border-radius:12px; font-size:16px;
+    color:var(--txt); background:var(--glass); border:1px solid var(--accent); }
+  .typebar input:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .typebar button { flex:0 0 auto; min-height:46px; padding:0 14px; border-radius:12px; cursor:pointer;
+    font-size:14px; font-weight:800; color:var(--txt); background:var(--glass); border:1px solid var(--glass-brd); }
+  #type-send { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
+  .addtext { display:flex; gap:6px; }
+  .addtext input { flex:1; min-width:0; }
+  .addtext button { flex:0 0 auto; min-height:48px; padding:0 13px; border-radius:13px; cursor:pointer;
+    color:var(--txt); font-size:13px; font-weight:700; background:var(--glass); border:1px solid var(--glass-brd); }
+
   #feedback { pointer-events:none; line-height:1; transform:scale(.6); opacity:0;
     font-size:clamp(46px,15vw,82px); font-weight:800; color:#fff;
     text-shadow:0 6px 40px rgba(59,130,246,.65), 0 2px 10px rgba(0,0,0,.6);
@@ -393,6 +411,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<form class="typebar" id="typebar" aria-label="Type on the PS5">
+  <input id="type-input" type="text" maxlength="256" placeholder="Type on PS5…" aria-label="Text for the PS5"
+    autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="send">
+  <button id="type-cancel" type="button" aria-label="Close the PS5 keyboard">✕</button>
+  <button id="type-send" type="submit">Send</button>
+</form>
+
 <div id="signin" class="overlay">
   <form id="signin-form">
     <img src="/icon.svg" alt="">
@@ -417,6 +442,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="seq" id="sc-seq" aria-live="polite"></div>
     <div class="count" id="sc-count"></div>
     <div class="palette" id="sc-palette" role="group" aria-label="Add a step"></div>
+    <div class="addtext">
+      <input id="sc-text" type="text" maxlength="64" placeholder="Text to type, e.g. Netflix"
+        aria-label="Text step" autocomplete="off" autocapitalize="off" spellcheck="false">
+      <button id="sc-addtext" type="button">Add text</button>
+    </div>
     <div class="sheet-actions">
       <button class="sys" id="sc-undo" type="button">Undo</button>
       <button class="sys" id="sc-clear" type="button">Clear</button>
@@ -447,7 +477,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
   const GLYPH = { CROSS:'✕', CIRCLE:'○', SQUARE:'□', TRIANGLE:'△',
                   UP:'▲', DOWN:'▼', LEFT:'◀', RIGHT:'▶', PS:'PS', OPTIONS:'Options',
                   SHARE:'Create', TOUCHPAD:'Pad', HOME:'Home', WAIT:'Wait 1s' };
-  const glyph = (name) => GLYPH[name] || name;
+  const TEXT_STEP = 'TEXT:';
+  const isTextStep = (step) => typeof step === 'string' && step.startsWith(TEXT_STEP);
+  const glyph = (name) => isTextStep(name) ? '“' + name.slice(TEXT_STEP.length) + '”' : (GLYPH[name] || name);
   let fbTimer, sentTimer;
   function flash(name) {
     fb.textContent = glyph(name);
@@ -567,6 +599,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       } else if (m.error) {
         note(m.error);
       }
+      if (m.keyboard) { kbPushAt = Date.now(); applyKeyboard(m.keyboard); }
       if (m.linked) settleLinkWait();
       else if (m.link_failed) settleLinkWait(m.error);
       if (m.linking || m.linked) refreshStatus();
@@ -577,14 +610,14 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   // Send and resolve when the server confirms it, so feedback never claims a
   // press that did not leave the phone.
-  function sendTracked(obj) {
+  function sendTracked(obj, timeout) {
     return new Promise((resolve, reject) => {
       if (!socketOpen()) { reject(new Error('not connected')); return; }
       const ref = nextRef++;
       const timer = setTimeout(() => {
         pendingRefs.delete(ref);
         reject(new Error('no reply'));
-      }, ACK_TIMEOUT);
+      }, timeout || ACK_TIMEOUT);
       pendingRefs.set(ref, { resolve, reject, timer });
       ws.send(JSON.stringify({ ...obj, ref }));
     });
@@ -606,7 +639,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   // --- status polling ---
   async function refreshStatus() {
-    const seq = ++statusSeq;
+    const seq = ++statusSeq, startedAt = Date.now();
     // A request stuck on a dead network must not stop polling for good.
     const abort = new AbortController();
     const abortTimer = setTimeout(() => abort.abort(), STATUS_FETCH_TIMEOUT);
@@ -618,6 +651,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       lastStatus = await r.json();
       if (seq !== statusSeq) return;
       serverDown = false;
+      if (lastStatus.keyboard_enabled && !keyboardEnabled) { keyboardEnabled = true; seedAppShortcuts(); }
+      // A push that arrived while this request was in flight is newer.
+      if (startedAt > kbPushAt) applyKeyboard(lastStatus.session_ready && lastStatus.keyboard || { open: false });
     } catch (_) {
       if (seq !== statusSeq) return;
       serverDown = true;
@@ -800,7 +836,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
   };
   const held = new Set();
   const btnEls = (name) => document.querySelectorAll('.btn[data-btn="' + name + '"]');
-  const keysDisabled = () => signedOut || editor.classList.contains('show');
+  const keysDisabled = () => signedOut || editor.classList.contains('show') ||
+    document.activeElement === typeInput;
   function releaseKeyboard() {
     held.forEach((key) => {
       const b = KEYMAP[key];
@@ -853,6 +890,55 @@ INDEX_HTML = r"""<!DOCTYPE html>
     stopRepeat(b);
     btnEls(b).forEach((el) => el.classList.remove('active'));
     send({ action: 'release', button: b });
+  });
+
+  // --- text entry into the console's on-screen keyboard ---
+  // The console says when its keyboard opens, and takes the whole text in one
+  // message, so typing here replaces letter-by-letter d-pad entry. Text is
+  // mirrored live as you type; Enter submits it.
+  const typebar = $('typebar'), typeInput = $('type-input');
+  const TYPE_DEBOUNCE = 150;
+  let kbOpen = false, typeTimer = null, kbPushAt = 0, keyboardEnabled = false;
+  function applyKeyboard(kb) {
+    const open = !!(kb && kb.open);
+    if (open === kbOpen) return;
+    kbOpen = open;
+    clearTimeout(typeTimer);
+    typebar.classList.toggle('show', open);
+    if (open) {
+      releaseAll();
+      typeInput.value = '';
+      // A running shortcut types for itself and keeps Esc for Cancel.
+      if (!run && !editor.classList.contains('show') && !signedOut) typeInput.focus();
+    } else if (document.activeElement === typeInput) {
+      typeInput.blur();
+    }
+  }
+  typeInput.addEventListener('input', () => {
+    clearTimeout(typeTimer);
+    typeTimer = setTimeout(() => {
+      // Quiet: a mirror that lands just after the keyboard closed is harmless.
+      if (kbOpen) sendTracked({ action: 'text', text: typeInput.value }).catch(() => {});
+    }, TYPE_DEBOUNCE);
+  });
+  typebar.addEventListener('submit', (e) => {
+    e.preventDefault();
+    clearTimeout(typeTimer);
+    sendTracked({ action: 'text', text: typeInput.value, submit: true })
+      .then(() => { showSent('Text sent', 'ok'); applyKeyboard({ open: false }); })
+      .catch((err) => {
+        showSent('Text not sent', 'bad');
+        if (err.message !== 'not connected' && err.message !== 'connection lost') note(err.message);
+      });
+  });
+  function closeConsoleKeyboard() {
+    clearTimeout(typeTimer);
+    sendTracked({ action: 'keyboard', accept: false }).catch(() => {});
+    applyKeyboard({ open: false });
+  }
+  $('type-cancel').addEventListener('click', closeConsoleKeyboard);
+  typeInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeConsoleKeyboard(); }
   });
 
   // POST a control endpoint and return the parsed JSON (throws on HTTP/app error).
@@ -921,7 +1007,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
   const STEPS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE', 'OPTIONS',
                  'PS', 'HOME', 'L1', 'R1', 'L2', 'R2', 'WAIT'];
   const STEP_SET = new Set(STEPS);
+  const MAX_TEXT_STEP = 64, TEXT_WAIT_SECONDS = 6;
+  const validTextStep = (step) => isTextStep(step) && step.length > TEXT_STEP.length &&
+    step.length <= TEXT_STEP.length + MAX_TEXT_STEP && !/[\x00-\x1f]/.test(step);
   const WAKE_HOME = { name: 'Wake & Home', steps: ['HOME'] };
+  // Apps can't be launched directly over Remote Play, so these go Home, open
+  // Search (top bar: Left pins focus on the first tab, then Right past Media),
+  // type the name and open the top result. Edit them if your console differs.
+  const APP_SHORTCUTS = ['Netflix', 'YouTube', 'Disney+'].map((app) => ({
+    name: app,
+    steps: ['HOME', 'WAIT', 'UP', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS'],
+  }));
 
   function cleanShortcuts(raw) {
     if (!Array.isArray(raw)) return [];
@@ -930,13 +1026,24 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (out.length >= MAX_SHORTCUTS) break;
       if (!item || typeof item.name !== 'string' || !Array.isArray(item.steps)) continue;
       const name = item.name.trim().slice(0, MAX_NAME);
-      const steps = item.steps.filter((s) => STEP_SET.has(s)).slice(0, MAX_STEPS);
+      const steps = item.steps.filter((s) => STEP_SET.has(s) || validTextStep(s)).slice(0, MAX_STEPS);
       if (name && steps.length) out.push({ name, steps });
     }
     return out;
   }
   let shortcuts = [];
   try { shortcuts = cleanShortcuts(JSON.parse(prefGet('shortcuts') || '[]')); } catch (_) {}
+  // Offer the app shortcuts once, and only when the server can type (they
+  // search by name); after that they are ordinary, editable shortcuts.
+  function seedAppShortcuts() {
+    if (prefGet('apps-seeded')) return;
+    const names = new Set(shortcuts.map((sc) => sc.name.toLowerCase()));
+    APP_SHORTCUTS.forEach((sc) => {
+      if (shortcuts.length < MAX_SHORTCUTS && !names.has(sc.name.toLowerCase())) shortcuts.push(sc);
+    });
+    if (prefSet('shortcuts', JSON.stringify(shortcuts))) prefSet('apps-seeded', '1');
+    renderChips();
+  }
   let editingChips = false, run = null;
   const chipRow = $('shortcuts'), runbar = $('runbar'), runLabel = $('run-label');
 
@@ -1012,6 +1119,17 @@ INDEX_HTML = r"""<!DOCTYPE html>
         const step = sc.steps[i];
         runLabel.textContent = sc.name + ' · ' + (i + 1) + '/' + total + ' ' + glyph(step);
         if (step === 'WAIT') { await sleep(WAIT_STEP, me); continue; }
+        if (isTextStep(step)) {
+          // The server waits for the console's keyboard to open, then submits.
+          me.texting = true;
+          await sendTracked({ action: 'text', text: step.slice(TEXT_STEP.length), submit: true,
+                              wait: TEXT_WAIT_SECONDS }, (TEXT_WAIT_SECONDS + 4) * 1000);
+          me.texting = false;
+          if (me.cancelled) return;
+          showSent(glyph(step) + ' sent', 'ok');
+          await sleep(STEP_GAP, me);
+          continue;
+        }
         const hold = step === 'HOME';
         const message = hold
           ? { action: 'hold', button: 'PS', duration: HOME_HOLD_SECONDS }
@@ -1060,6 +1178,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     me.cancelled = true;
     if (me.wakeSleep) me.wakeSleep();
     if (me.holding) send({ action: 'release', button: 'PS' });
+    if (me.texting) send({ action: 'keyboard', accept: false });
     if (me.linking) stopBringUp();
     settleLinkWait();
     showSent('Cancelled', 'wait');
@@ -1111,6 +1230,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     renderChips();
   }
   scName.addEventListener('input', renderDraft);
+  const scText = $('sc-text');
+  function addTextStep() {
+    const step = TEXT_STEP + scText.value.trim();
+    if (!validTextStep(step) || draft.length >= MAX_STEPS) return;
+    draft.push(step);
+    scText.value = '';
+    renderDraft();
+  }
+  $('sc-addtext').addEventListener('click', addTextStep);
+  scText.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addTextStep(); } });
   $('sc-undo').addEventListener('click', () => { draft.pop(); renderDraft(); });
   $('sc-clear').addEventListener('click', () => { draft = []; renderDraft(); });
   $('sc-close').addEventListener('click', closeEditor);

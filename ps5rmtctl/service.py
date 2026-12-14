@@ -18,8 +18,9 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import contextmanager
-from typing import Dict, Iterable, List, Optional, Set
+from typing import Callable, Dict, Iterable, List, Optional, Set
 
+from . import keyboard
 from .buttons import resolve
 from .core import PS5, PS5Error
 
@@ -28,6 +29,8 @@ _LOGGER = logging.getLogger(__name__)
 # Bounds on library calls that have no timeout of their own.
 STATUS_TIMEOUT = 5.0
 CONNECT_TIMEOUT = 20.0
+# Longest a text request may wait for the console's keyboard to open.
+MAX_KEYBOARD_WAIT = 10.0
 # Consecutive unanswered status polls before the console counts as gone. One
 # lost UDP packet must not drop a working session.
 MAX_STATUS_MISSES = 3
@@ -93,6 +96,7 @@ class PS5Service:
         idle_timeout: float = 120.0,
         connect_timeout: float = CONNECT_TIMEOUT,
         status_timeout: float = STATUS_TIMEOUT,
+        enable_keyboard: bool = False,
     ):
         self.ps5 = PS5(host, user)
         self.host = host
@@ -118,6 +122,16 @@ class PS5Service:
         # Releases that failed to send and are retried while the session lives.
         self._unreleased_buttons: set[str] = set()
         self._unreleased_sticks: set[str] = set()
+        # Remote keyboard: patches the library's control channel when enabled.
+        self.enable_keyboard = enable_keyboard
+        if enable_keyboard:
+            keyboard.install()
+        # Called with the keyboard state whenever the console opens, edits or
+        # closes its on-screen keyboard (e.g. to push it to web clients).
+        self.keyboard_listeners: List[Callable[[dict], None]] = []
+        # Bumped by close_keyboard, so a text request still waiting for the
+        # keyboard to open (a cancelled shortcut) gives up instead of typing.
+        self._text_generation = 0
 
     @property
     def device(self):
@@ -152,6 +166,76 @@ class PS5Service:
     def _touch(self) -> None:
         self._last_activity = asyncio.get_running_loop().time()
 
+    # ---------------------------------------------------------------- keyboard
+    def _keyboard_state(self) -> Optional[keyboard.KeyboardState]:
+        return keyboard.state_of(self.device.session) if self._is_ready() else None
+
+    @property
+    def keyboard(self) -> dict:
+        """Whether the console's on-screen keyboard is open: ``{"open": bool}``."""
+        state = self._keyboard_state()
+        return state.as_dict() if state is not None else {"open": False}
+
+    def _keyboard_changed(self, state: keyboard.KeyboardState) -> None:
+        if keyboard.state_of(self.device.session) is not state:
+            return  # a session we already dropped
+        self._notify_keyboard(state.as_dict())
+
+    def _notify_keyboard(self, snapshot: dict) -> None:
+        for listener in list(self.keyboard_listeners):
+            try:
+                listener(snapshot)
+            except Exception:
+                _LOGGER.exception("Keyboard listener failed")
+
+    def _keyboard_for_input(self) -> keyboard.KeyboardState:
+        if not self.enable_keyboard:
+            raise PS5Error("Text input is turned off on this server.")
+        if not self._is_ready():
+            raise PS5Error("Not linked to the console; text was not sent.")
+        state = keyboard.state_of(self.device.session)
+        if state is None:
+            raise PS5Error("This session has no remote keyboard. Unlink and link again.")
+        return state
+
+    async def send_text(self, text: str, *, submit: bool = False, wait: float = 0.0) -> dict:
+        """Put ``text`` into the console's open keyboard; ``submit`` confirms it.
+
+        ``wait`` is how long to wait for the keyboard to open, e.g. right after
+        a shortcut selected a search field. Never links: the keyboard can only
+        be open on a live session.
+        """
+        state = self._keyboard_for_input()
+        generation = self._text_generation
+        if not state.is_open and wait > 0:
+            try:
+                await asyncio.wait_for(state.opened_event().wait(), min(wait, MAX_KEYBOARD_WAIT))
+            except TimeoutError:
+                pass
+        async with self._lock:
+            state = self._keyboard_for_input()
+            if generation != self._text_generation:
+                raise PS5Error("Text was cancelled.")
+            if not state.is_open:
+                raise PS5Error("The PS5 keyboard is not open. Select a text field first.")
+            with _library_errors("type text"):
+                keyboard.set_text(self.device.session, text)
+                if submit:
+                    keyboard.close(self.device.session, accept=True)
+            self._touch()
+        return {"text": text, "submitted": submit}
+
+    async def close_keyboard(self, *, accept: bool = False) -> dict:
+        """Close the console's keyboard, submitting (accept) or cancelling it."""
+        self._text_generation += 1
+        async with self._lock:
+            state = self._keyboard_for_input()
+            if state.is_open:
+                with _library_errors("close the keyboard"):
+                    keyboard.close(self.device.session, accept=accept)
+                self._touch()
+        return self.keyboard
+
     def _forget_inputs(self) -> None:
         self._held.clear()
         self._stick_owner.clear()
@@ -159,8 +243,13 @@ class PS5Service:
         self._unreleased_sticks.clear()
 
     def _drop_session(self) -> None:
+        # Not via _is_ready(): a session that died on its own still had it open.
+        state = keyboard.state_of(self.device.session)
+        was_open = state is not None and state.is_open
         self.device.disconnect()
         self._forget_inputs()
+        if was_open:  # tell pages to hide their text field
+            self._notify_keyboard({"open": False})
 
     # ------------------------------------------------------------------ status
     async def _poll_status(self) -> dict:
@@ -263,6 +352,8 @@ class PS5Service:
                     raise PS5Error(
                         f"Could not create session. Is user '{self.user}' registered with this console?"
                     )
+                if self.enable_keyboard:
+                    keyboard.attach(sess, self._keyboard_changed)
                 # The library's start() can wait forever if the console drops
                 # the connection mid-handshake.
                 try:
@@ -562,6 +653,8 @@ class PS5Service:
             "status": self.device.status_name if reachable else "unreachable",
             "app": self.device.app_name if reachable else None,
             "session_ready": self._is_ready(),
+            "keyboard": self.keyboard,
+            "keyboard_enabled": self.enable_keyboard,
         }
 
     async def close(self) -> None:
