@@ -180,8 +180,8 @@ shortcuts of up to 24 steps, including 1-second waits and text to type
 (**Add text**). Tap **Cancel** or press `Esc` to stop a running one; it also stops
 if the page is hidden.
 
-**App shortcuts.** Remote Play can't launch an app directly, so *Netflix*,
-*YouTube* and *Disney+* are ordinary shortcuts, added once per browser when the
+**App shortcuts.** Remote Play can't launch an app directly, so *Netflix*
+and *YouTube* are ordinary shortcuts, added once per browser when the
 server has typing turned on (they search by name): Home, then up to the top
 bar, over to Search (from either home tab), switch the search to its Media tab, open the keyboard,
 type the app's name, open the first result and press Launch. If your home

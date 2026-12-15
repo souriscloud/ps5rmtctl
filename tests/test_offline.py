@@ -1694,7 +1694,8 @@ def test_webui_has_text_entry_and_app_shortcuts():
     assert 'id="typebar"' in html and "applyKeyboard(m.keyboard)" in html
     assert "action: 'text', text: typeInput.value, submit: true }, SUBMIT_TIMEOUT" in html
     assert "document.activeElement === typeInput" in html  # typing never drives the d-pad
-    for app in ("'Netflix'", "'YouTube'", "'Disney+'"):
+    assert "RETIRED_APPS = ['Disney+']" in html
+    for app in ("'Netflix'", "'YouTube'"):
         assert app in html
     assert "STEP_SET.has(s) || validTextStep(s)" in html and "prefGet('apps-seeded')" in html
     # App shortcuts search by name, so they only appear when the server can type.
