@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
+import time
 from collections.abc import Callable
 
 from pyremoteplay.session import Session
@@ -68,7 +69,10 @@ class KeyboardState:
         self.counter = 0
         self.buffer = bytearray()
         self.on_change = on_change
+        self.echoed = ""
+        self.opened_at: float | None = None
         self._opened: asyncio.Event | None = None
+        self._echo: asyncio.Event | None = None
 
     def as_dict(self) -> dict:
         # The text stays on the server: it may be a password typed at the TV.
@@ -81,8 +85,20 @@ class KeyboardState:
                 self._opened.set()
         return self._opened
 
+    def expect_echo(self) -> asyncio.Event:
+        """An event set when the console next echoes the keyboard text."""
+        self._echo = asyncio.Event()
+        return self._echo
+
+    def _echo_received(self, text: str) -> None:
+        self.echoed = text
+        if self._echo is not None:
+            self._echo.set()
+
     def _set(self, is_open: bool, text: str | None = None) -> None:
         changed = is_open != self.is_open or (text is not None and text != self.text)
+        if is_open and not self.is_open:
+            self.opened_at = time.monotonic()
         self.is_open = is_open
         if text is not None:
             self.text = text
@@ -127,6 +143,7 @@ def set_text(session, text: str) -> None:
     state.counter += 1
     header = _TEXT_REQUEST_HEADER.pack(state.counter, len(data), len(data))
     _send_ctrl(session, MSG_KEYBOARD_TEXT_CHANGE_REQ, header + data)
+    _LOGGER.info("Sent keyboard text (length %d, request %d)", len(data), state.counter)
     state.text = text
 
 
@@ -136,6 +153,7 @@ def close(session, accept: bool) -> None:
     if state is None:
         raise RuntimeError("Keyboard is not enabled for this session")
     _send_ctrl(session, MSG_KEYBOARD_CLOSE_REQ, _ACCEPT if accept else _CANCEL)
+    _LOGGER.info("Asked the console to %s its keyboard", "accept" if accept else "cancel")
     state._set(False)
 
 
@@ -157,19 +175,22 @@ def _on_keyboard_message(state: KeyboardState, msg_type: int, payload: bytes) ->
             _LOGGER.warning("Short keyboard-open message (%d bytes)", len(payload))
             return
         (length,) = _OPEN_HEADER.unpack_from(payload)
-        _LOGGER.info("Console opened its keyboard")
+        _LOGGER.info("Console opened its keyboard (%d bytes, text length %d)", len(payload), length)
         state._set(True, _text_after(payload, _OPEN_HEADER, length))
     elif msg_type == MSG_KEYBOARD_TEXT_CHANGE_RES:
         if len(payload) < _TEXT_RESPONSE_HEADER.size:
             _LOGGER.warning("Short keyboard-text message (%d bytes)", len(payload))
             return
         _, _, length, _ = _TEXT_RESPONSE_HEADER.unpack_from(payload)
+        text = _text_after(payload, _TEXT_RESPONSE_HEADER, length)
+        _LOGGER.info("Console echoed keyboard text (length %d)", length)
+        state._echo_received(text)
         # The console echoes our text, possibly after we already submitted and
         # closed it: an echo updates the text but never reopens the keyboard.
         if state.is_open:
-            state._set(True, _text_after(payload, _TEXT_RESPONSE_HEADER, length))
+            state._set(True, text)
     elif msg_type == MSG_KEYBOARD_CLOSE_REMOTE:
-        _LOGGER.info("Console closed its keyboard")
+        _LOGGER.info("Console closed its keyboard (%d bytes)", len(payload))
         state._set(False)
 
 

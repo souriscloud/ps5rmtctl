@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from contextlib import contextmanager
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
@@ -31,6 +32,10 @@ STATUS_TIMEOUT = 5.0
 CONNECT_TIMEOUT = 20.0
 # Longest a text request may wait for the console's keyboard to open.
 MAX_KEYBOARD_WAIT = 10.0
+# The console applies keyboard text asynchronously: accepting before it has
+# echoed the text back submits an empty field, so wait for the echo first.
+KEYBOARD_SETTLE = 0.3
+KEYBOARD_ECHO_WAIT = 2.0
 # Consecutive unanswered status polls before the console counts as gone. One
 # lost UDP packet must not drop a working session.
 MAX_STATUS_MISSES = 3
@@ -218,12 +223,28 @@ class PS5Service:
                 raise PS5Error("Text was cancelled.")
             if not state.is_open:
                 raise PS5Error("The PS5 keyboard is not open. Select a text field first.")
+            if submit and state.opened_at is not None:
+                # A keyboard that has only just opened ignores text sent at once.
+                settle = KEYBOARD_SETTLE - (time.monotonic() - state.opened_at)
+                if settle > 0:
+                    await asyncio.sleep(settle)
+            echo = state.expect_echo()
             with _library_errors("type text"):
                 keyboard.set_text(self.device.session, text)
-                if submit:
-                    keyboard.close(self.device.session, accept=True)
             self._touch()
-        return {"text": text, "submitted": submit}
+            if not submit:
+                return {"text": text, "submitted": False}
+            try:
+                await asyncio.wait_for(echo.wait(), KEYBOARD_ECHO_WAIT)
+            except TimeoutError:
+                _LOGGER.warning("Console did not confirm the keyboard text; submitting anyway")
+            state = self._keyboard_for_input()
+            if not state.is_open:
+                raise PS5Error("The PS5 closed its keyboard before the text was submitted.")
+            with _library_errors("submit text"):
+                keyboard.close(self.device.session, accept=True)
+            self._touch()
+        return {"text": text, "submitted": True}
 
     async def close_keyboard(self, *, accept: bool = False) -> dict:
         """Close the console's keyboard, submitting (accept) or cancelling it."""

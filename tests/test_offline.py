@@ -1446,7 +1446,21 @@ class _KbSession(_FakeSession):
         self._build_msg = keyboard._build_msg.__get__(self)
 
     def _send(self, data):
+        import asyncio
+        import struct
+
         self.sent.append(data)
+        msg_type, plain = _kb_sent(self)[-1]
+        if msg_type == 0x23 and getattr(self, "echo", True):
+            # Like the console: echo the text back a moment later.
+            counter, length = struct.unpack_from("!II", plain)
+            text = plain[36:36 + length]
+            reply = struct.pack("!III4x16x4xI", counter, 0, length, length) + text
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            loop.call_soon(lambda: self._handle(_kb_frame(self, 0x24, reply)))
 
 
 def _kb_frame(session, msg_type, payload=b""):
