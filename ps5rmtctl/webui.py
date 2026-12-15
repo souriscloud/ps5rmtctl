@@ -119,10 +119,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   #link.linked { background:linear-gradient(165deg,var(--accent),var(--accent2)); border-color:transparent;
     box-shadow:0 6px 22px rgba(59,130,246,.35); }
 
-  .controls { flex:1; display:flex; flex-direction:column; gap:16px; }
+  .controls { flex:1; display:flex; flex-direction:column; gap:clamp(8px,1.8dvh,16px); }
 
   /* flash band: the empty space between Link/Wake and the clusters */
-  .flash { flex:1; min-height:clamp(64px,13vh,108px);
+  .flash { flex:1; min-height:clamp(0px,13dvh - 70px,108px);
     display:flex; align-items:center; justify-content:center; overflow:visible; }
 
   .btn { appearance:none; cursor:pointer; color:var(--txt); border:1px solid rgba(255,255,255,0.2);
@@ -148,8 +148,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     background:radial-gradient(120% 120% at 50% 30%, rgba(255,255,255,0.06), rgba(255,255,255,0.012));
     box-shadow:inset 0 2px 14px rgba(0,0,0,0.55), 0 8px 24px rgba(0,0,0,0.35); }
   .cluster { display:grid; gap:clamp(6px,1.8vw,9px);
-    grid-template-columns:repeat(3, clamp(34px,11.5vw,62px));
-    grid-template-rows:repeat(3, clamp(34px,11.5vw,62px)); }
+    grid-template-columns:repeat(3, clamp(30px,min(11.5vw,5.8dvh),62px));
+    grid-template-rows:repeat(3, clamp(30px,min(11.5vw,5.8dvh),62px)); }
   .cluster .c { display:flex; align-items:center; justify-content:center; }
   .cluster .c::after { content:""; width:8px; height:8px; border-radius:50%;
     background:rgba(255,255,255,0.10); }
@@ -178,7 +178,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   /* analog sticks */
   .sticks { display:flex; gap:14px; }
-  .stick { position:relative; flex:1; max-width:clamp(96px,30vw,138px); aspect-ratio:1/1;
+  .stick { position:relative; flex:1; max-width:clamp(72px,min(30vw,13dvh),138px); aspect-ratio:1/1;
     margin:0 auto; border-radius:50%; touch-action:none; cursor:grab;
     border:1px solid var(--glass-brd);
     background:radial-gradient(120% 120% at 50% 30%, rgba(255,255,255,0.06), rgba(255,255,255,0.012));
@@ -208,8 +208,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
   html[data-mode="remote"] .controls { display:none; }
   /* Gamepad is tall: keep shortcuts above it instead of below the fold. */
   html:not([data-mode="remote"]) .controls { order:1; }
-  .ring { position:relative; flex:0 0 auto; margin:auto; aspect-ratio:1/1; border-radius:50%; overflow:hidden;
-    width:max(170px, min(100%, 420px, calc(100dvh - 398px - env(safe-area-inset-top) - env(safe-area-inset-bottom))));
+  /* The ring takes whatever height is left on screen, so everything fits on short phones. */
+  .ringbox { flex:1 1 0; min-height:150px; container-type:size;
+    display:flex; align-items:center; justify-content:center; }
+  .ring { position:relative; flex:0 0 auto; aspect-ratio:1/1; border-radius:50%; overflow:hidden;
+    width:min(100cqw, 100cqh, 420px);
     border:1px solid var(--glass-brd);
     background:
       linear-gradient(45deg, transparent calc(50% - .5px), rgba(255,255,255,.1) 50%, transparent calc(50% + .5px)),
@@ -233,12 +236,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
     font-size:11.5px; padding:3px 2px; line-height:1.1; }
   .nav .btn b, .media .btn b { font-size:17px; line-height:1; }
   .media-note { margin:0; text-align:center; color:var(--muted); font-size:11px; line-height:1.25; }
+  /* Short phones (iPhone SE with browser bars): trim so nothing falls below the fold. */
+  @media (max-height:620px) {
+    .wrap, .tv { gap:7px; }
+    .media-note { display:none; }
+    .ringbox { min-height:120px; }
+    .nav .btn, .media .btn { min-height:44px; }
+    .chip, .sys { min-height:36px; }
+    .shoulders .btn, .system .btn { height:38px; }
+  }
 
   /* shortcuts */
-  .shortcuts { display:flex; gap:7px; overflow-x:auto; padding:1px; scrollbar-width:none;
-    -webkit-overflow-scrolling:touch; touch-action:pan-x; }
-  .shortcuts::-webkit-scrollbar { display:none; }
-  .chip { flex:0 0 auto; appearance:none; cursor:pointer; min-height:42px; max-width:170px; padding:0 13px;
+  .shortcuts { display:flex; flex-wrap:wrap; gap:7px; padding:1px; }
+  .chip { flex:1 1 auto; appearance:none; cursor:pointer; min-height:42px; max-width:170px; padding:0 13px;
     overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--txt); font-size:13px; font-weight:700;
     border-radius:12px; background:var(--glass); border:1px solid var(--glass-brd); }
   .chip.primary { border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); color:#fff; }
@@ -333,13 +343,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
   </div>
 
   <section class="tv" aria-label="TV remote">
-    <div class="ring">
+    <div class="ringbox"><div class="ring">
       <button class="btn w up" data-btn="UP" aria-label="Up">▲</button>
       <button class="btn w left" data-btn="LEFT" aria-label="Left">◀</button>
       <button class="btn w right" data-btn="RIGHT" aria-label="Right">▶</button>
       <button class="btn w down" data-btn="DOWN" aria-label="Down">▼</button>
       <button class="btn ok" data-btn="CROSS" aria-label="OK (Cross)">OK</button>
-    </div>
+    </div></div>
     <div class="nav">
       <button class="btn" data-btn="CIRCLE" aria-label="Back (Circle)"><b>○</b>Back</button>
       <button class="btn" id="home-btn" aria-label="Home (hold PS button)"><b>⌂</b>Home</button>
