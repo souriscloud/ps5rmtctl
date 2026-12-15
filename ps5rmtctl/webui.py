@@ -561,6 +561,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   let nextRef = 1;
   const pendingRefs = new Map();
   const ACK_TIMEOUT = 4000;
+  const SUBMIT_TIMEOUT = 8000;   // the server waits for the PS5's echo and search results
   const STATUS_FETCH_TIMEOUT = 12000;
 
   function wsUrl() {
@@ -924,7 +925,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   typebar.addEventListener('submit', (e) => {
     e.preventDefault();
     clearTimeout(typeTimer);
-    sendTracked({ action: 'text', text: typeInput.value, submit: true })
+    sendTracked({ action: 'text', text: typeInput.value, submit: true }, SUBMIT_TIMEOUT)
       .then(() => { showSent('Text sent', 'ok'); applyKeyboard({ open: false }); })
       .catch((err) => {
         showSent('Text not sent', 'bad');
@@ -1145,7 +1146,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
           // The server waits for the console's keyboard to open, then submits.
           me.texting = true;
           await sendTracked({ action: 'text', text: step.slice(TEXT_STEP.length), submit: true,
-                              wait: TEXT_WAIT_SECONDS }, (TEXT_WAIT_SECONDS + 4) * 1000);
+                              wait: TEXT_WAIT_SECONDS }, (TEXT_WAIT_SECONDS + 6) * 1000);
           me.texting = false;
           if (me.cancelled) return;
           showSent(glyph(step) + ' sent', 'ok');

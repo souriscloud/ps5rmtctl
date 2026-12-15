@@ -1692,7 +1692,7 @@ def test_webui_has_text_entry_and_app_shortcuts():
     from ps5rmtctl.webui import INDEX_HTML as html
 
     assert 'id="typebar"' in html and "applyKeyboard(m.keyboard)" in html
-    assert "action: 'text', text: typeInput.value, submit: true" in html
+    assert "action: 'text', text: typeInput.value, submit: true }, SUBMIT_TIMEOUT" in html
     assert "document.activeElement === typeInput" in html  # typing never drives the d-pad
     for app in ("'Netflix'", "'YouTube'", "'Disney+'"):
         assert app in html
@@ -1704,6 +1704,9 @@ def test_webui_has_text_entry_and_app_shortcuts():
 
 
 def _run():
+    from ps5rmtctl import service
+
+    service.KEYBOARD_SUBMIT_SETTLE = 0  # the real pause waits for PS5 search results
     tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
         t()

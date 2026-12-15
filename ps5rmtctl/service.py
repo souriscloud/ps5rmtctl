@@ -36,6 +36,9 @@ MAX_KEYBOARD_WAIT = 10.0
 # echoed the text back submits an empty field, so wait for the echo first.
 KEYBOARD_SETTLE = 0.3
 KEYBOARD_ECHO_WAIT = 2.0
+# Submitting before search-as-you-type results load leaves focus on the field
+# (Cross then reopens the keyboard); after they load, focus moves to the first.
+KEYBOARD_SUBMIT_SETTLE = 1.5
 # Consecutive unanswered status polls before the console counts as gone. One
 # lost UDP packet must not drop a working session.
 MAX_STATUS_MISSES = 3
@@ -238,6 +241,7 @@ class PS5Service:
                 await asyncio.wait_for(echo.wait(), KEYBOARD_ECHO_WAIT)
             except TimeoutError:
                 _LOGGER.warning("Console did not confirm the keyboard text; submitting anyway")
+            await asyncio.sleep(KEYBOARD_SUBMIT_SETTLE)
             state = self._keyboard_for_input()
             if not state.is_open:
                 raise PS5Error("The PS5 closed its keyboard before the text was submitted.")
