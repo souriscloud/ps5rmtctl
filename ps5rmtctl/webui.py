@@ -1015,20 +1015,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // Search (Up to the tab bar, Left Left to Games whichever tab home
   // remembers, Right past Media to the magnifier), switch
   // the search to its Media tab (L1 L1 R1 works from any tab), open the
-  // keyboard, type the name, open the top app and press its Launch button.
+  // keyboard, type the name, give the results a moment to take focus, open
+  // the top app and press its Launch button.
   // Checked on a PS5 with the Czech UI; edit them if your console differs.
   const APP_SHORTCUTS = ['Netflix', 'YouTube', 'Disney+'].map((app) => ({
     name: app,
     steps: ['HOME', 'WAIT', 'UP', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1',
-            'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
+            'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
   }));
   // Earlier releases' paths missed the keyboard; unedited copies get the new one.
   const OLD_APP_STEPS = (app) => [
     ['HOME', 'WAIT', 'UP', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS'],
     ['HOME', 'WAIT', 'UP', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1', 'WAIT',
      'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
+    ['HOME', 'WAIT', 'UP', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1',
+     'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
   ].map((steps) => JSON.stringify(steps));
-  const APPS_SEEDED = '3';
+  const APPS_SEEDED = '4';
 
   function cleanShortcuts(raw) {
     if (!Array.isArray(raw)) return [];
