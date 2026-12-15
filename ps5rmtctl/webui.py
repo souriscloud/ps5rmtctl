@@ -1022,7 +1022,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   const APP_SHORTCUTS = ['Netflix', 'YouTube', 'Disney+'].map((app) => ({
     name: app,
     steps: ['HOME', 'WAIT', 'UP', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1',
-            'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
+            'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'WAIT', 'CROSS', 'WAIT', 'WAIT', 'CROSS'],
   }));
   // Earlier releases' paths missed the keyboard; unedited copies get the new one.
   const OLD_APP_STEPS = (app) => [
@@ -1031,8 +1031,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
      'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
     ['HOME', 'WAIT', 'UP', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1',
      'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
+    ['HOME', 'WAIT', 'UP', 'LEFT', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1',
+     'WAIT', 'CROSS', TEXT_STEP + app, 'WAIT', 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
   ].map((steps) => JSON.stringify(steps));
-  const APPS_SEEDED = '4';
+  const APPS_SEEDED = '5';
 
   function cleanShortcuts(raw) {
     if (!Array.isArray(raw)) return [];
