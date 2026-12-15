@@ -183,7 +183,7 @@ if the page is hidden.
 **App shortcuts.** Remote Play can't launch an app directly, so *Netflix*,
 *YouTube* and *Disney+* are ordinary shortcuts, added once per browser when the
 server has typing turned on (they search by name): Home, then up to the top
-bar and right to Search, switch the search to its Media tab, open the keyboard,
+bar, over to Search (from either home tab), switch the search to its Media tab, open the keyboard,
 type the app's name, open the first result and press Launch. If your home
 screen differs, tap **Edit** and adjust the steps, or delete the ones you don't
 use.
