@@ -1012,12 +1012,19 @@ INDEX_HTML = r"""<!DOCTYPE html>
     step.length <= TEXT_STEP.length + MAX_TEXT_STEP && !/[\x00-\x1f]/.test(step);
   const WAKE_HOME = { name: 'Wake & Home', steps: ['HOME'] };
   // Apps can't be launched directly over Remote Play, so these go Home, open
-  // Search (top bar: Left pins focus on the first tab, then Right past Media),
-  // type the name and open the top result. Edit them if your console differs.
+  // Search (Up to the Games tab, Right past Media to the magnifier), switch
+  // the search to its Media tab (L1 L1 R1 works from any tab), open the
+  // keyboard, type the name, open the top app and press its Launch button.
+  // Checked on a PS5 with the Czech UI; edit them if your console differs.
   const APP_SHORTCUTS = ['Netflix', 'YouTube', 'Disney+'].map((app) => ({
     name: app,
-    steps: ['HOME', 'WAIT', 'UP', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS'],
+    steps: ['HOME', 'WAIT', 'UP', 'RIGHT', 'RIGHT', 'CROSS', 'WAIT', 'L1', 'L1', 'R1', 'WAIT',
+            'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS', 'WAIT', 'CROSS'],
   }));
+  // The first release's path missed the keyboard; unedited copies get the new one.
+  const OLD_APP_STEPS = (app) => JSON.stringify(
+    ['HOME', 'WAIT', 'UP', 'LEFT', 'RIGHT', 'RIGHT', 'CROSS', TEXT_STEP + app, 'WAIT', 'CROSS']);
+  const APPS_SEEDED = '2';
 
   function cleanShortcuts(raw) {
     if (!Array.isArray(raw)) return [];
@@ -1036,12 +1043,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // Offer the app shortcuts once, and only when the server can type (they
   // search by name); after that they are ordinary, editable shortcuts.
   function seedAppShortcuts() {
-    if (prefGet('apps-seeded')) return;
-    const names = new Set(shortcuts.map((sc) => sc.name.toLowerCase()));
-    APP_SHORTCUTS.forEach((sc) => {
-      if (shortcuts.length < MAX_SHORTCUTS && !names.has(sc.name.toLowerCase())) shortcuts.push(sc);
-    });
-    if (prefSet('shortcuts', JSON.stringify(shortcuts))) prefSet('apps-seeded', '1');
+    const seeded = prefGet('apps-seeded');
+    if (seeded === APPS_SEEDED) return;
+    if (seeded) {
+      shortcuts.forEach((sc) => {
+        const app = APP_SHORTCUTS.find((a) => a.name === sc.name);
+        if (app && JSON.stringify(sc.steps) === OLD_APP_STEPS(app.name)) sc.steps = app.steps.slice();
+      });
+    } else {
+      const names = new Set(shortcuts.map((sc) => sc.name.toLowerCase()));
+      APP_SHORTCUTS.forEach((sc) => {
+        if (shortcuts.length < MAX_SHORTCUTS && !names.has(sc.name.toLowerCase())) shortcuts.push(sc);
+      });
+    }
+    if (prefSet('shortcuts', JSON.stringify(shortcuts))) prefSet('apps-seeded', APPS_SEEDED);
     renderChips();
   }
   let editingChips = false, run = null;

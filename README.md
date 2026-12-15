@@ -182,10 +182,11 @@ if the page is hidden.
 
 **App shortcuts.** Remote Play can't launch an app directly, so *Netflix*,
 *YouTube* and *Disney+* are ordinary shortcuts, added once per browser when the
-server has typing turned on (they search by name): Home,
-then up to the top bar and right to Search, type the app's name, and open the
-first result. If your home screen differs, tap **Edit** and adjust the steps, or
-delete the ones you don't use.
+server has typing turned on (they search by name): Home, then up to the top
+bar and right to Search, switch the search to its Media tab, open the keyboard,
+type the app's name, open the first result and press Launch. If your home
+screen differs, tap **Edit** and adjust the steps, or delete the ones you don't
+use.
 
 **Typing** (experimental, off by default: start the server with `--keyboard` or
 set `PS5RMTCTL_KEYBOARD=1`). When the PS5 opens its on-screen keyboard (a search box, a login

@@ -539,7 +539,7 @@ def test_webui_uses_cookie_session():
     assert "localStorage.setItem(PREFS + key, value)" in html
     assert "prefSet('mode'" in html and "prefSet('shortcuts'" in html
     assert html.count("prefSet('shortcuts'") == 2  # saving, and seeding the app shortcuts
-    assert "prefSet('apps-seeded', '1')" in html
+    assert "prefSet('apps-seeded', APPS_SEEDED)" in html
     assert html.count("prefSet(") == 5  # the definition plus those four
     assert "Bearer" not in html and "/ws?token" not in html
     assert 'id="signin-form"' in html and "/api/login" in html and "/api/logout" in html
