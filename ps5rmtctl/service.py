@@ -36,9 +36,9 @@ MAX_KEYBOARD_WAIT = 10.0
 # echoed the text back submits an empty field, so wait for the echo first.
 KEYBOARD_SETTLE = 0.3
 KEYBOARD_ECHO_WAIT = 2.0
-# Submitting before search-as-you-type results load leaves focus on the field
-# (Cross then reopens the keyboard); after they load, focus moves to the first.
-KEYBOARD_SUBMIT_SETTLE = 1.5
+# Submitting soon after a fresh PS5 search opens leaves focus on the field
+# (Cross then reopens the keyboard); 1.5 s was too short on the console, 3 s works.
+KEYBOARD_SUBMIT_SETTLE = 3.0
 # Consecutive unanswered status polls before the console counts as gone. One
 # lost UDP packet must not drop a working session.
 MAX_STATUS_MISSES = 3
