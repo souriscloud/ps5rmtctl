@@ -21,7 +21,11 @@ import time
 from contextlib import contextmanager
 from typing import Callable, Dict, Iterable, List, Optional, Set
 
-from . import keyboard
+from pyremoteplay.errors import RPErrorHandler
+from pyremoteplay.session import Session
+from requests.exceptions import ConnectionError as PortClosed
+
+from . import keyboard, teardown
 from .buttons import resolve
 from .core import PS5, PS5Error
 
@@ -29,7 +33,21 @@ _LOGGER = logging.getLogger(__name__)
 
 # Bounds on library calls that have no timeout of their own.
 STATUS_TIMEOUT = 5.0
-CONNECT_TIMEOUT = 20.0
+CONNECT_TIMEOUT = 12.0
+# Measured on a PS5: after any session ends it refuses a new one for 8-9 s. Asking
+# too early can sign in and then find the port closed, which blocks the console
+# for another 30-40 s. So leave it alone for this long before linking again.
+SESSION_COOLDOWN = 10.0
+# If it is occupied anyway, keep retrying for this long before giving up.
+BUSY_RETRY_TIMEOUT = 45.0
+BUSY_RETRY_DELAY = 5.0
+# How long the console may take to reach rest mode, and to settle once there.
+REST_TIMEOUT = 45.0
+REST_SETTLE = 3.0
+# Seconds between wakeup packets while the console stays in rest mode.
+WAKE_RESEND = 6.0
+# With no page open, a session is released after this instead of idle_timeout.
+ABANDONED_TIMEOUT = 60.0
 # Longest a text request may wait for the console's keyboard to open.
 MAX_KEYBOARD_WAIT = 10.0
 # The console applies keyboard text asynchronously: accepting before it has
@@ -48,6 +66,27 @@ _LIBRARY_ERRORS = (OSError, RuntimeError, ValueError, KeyError)
 
 class ConsoleBusy(PS5Error):
     """The console is still waking or linking; the input was not sent."""
+
+
+class ConsoleOccupied(PS5Error):
+    """The console says it already has a Remote Play session. Often clears itself."""
+
+    problem = "occupied"
+
+
+class ConsoleStuck(PS5Error):
+    """The console's Remote Play service hangs; only rest mode or a restart fixes it."""
+
+    problem = "stuck"
+
+
+_IN_USE = RPErrorHandler.Message.RP_IN_USE.value
+_CRASHED = RPErrorHandler.Message.CRASH.value
+_OCCUPIED_TEXT = (
+    "The PS5 says another Remote Play session is connected. Close Remote Play on "
+    "other devices, or try again in a minute."
+)
+_STUCK_TEXT = "Remote Play on the PS5 is stuck. Resetting the link usually fixes it."
 
 
 class _TimedHold:
@@ -104,6 +143,8 @@ class PS5Service:
         idle_timeout: float = 120.0,
         connect_timeout: float = CONNECT_TIMEOUT,
         status_timeout: float = STATUS_TIMEOUT,
+        busy_timeout: float = BUSY_RETRY_TIMEOUT,
+        cooldown: float = SESSION_COOLDOWN,
         enable_keyboard: bool = False,
     ):
         self.ps5 = PS5(host, user)
@@ -113,10 +154,18 @@ class PS5Service:
         self.session_timeout = session_timeout
         self.connect_timeout = connect_timeout
         self.status_timeout = status_timeout
+        self.busy_timeout = busy_timeout
+        self.cooldown = cooldown
+        self._ended_at: Optional[float] = None  # when our last session ended
         # Seconds of inactivity after which the session is auto-released so it
         # doesn't block other Remote Play clients. 0 disables auto-release.
         self.idle_timeout = idle_timeout
         self._last_activity = 0.0
+        # Open pages, and when the last one went away.
+        self._clients = 0
+        self._abandoned_at: Optional[float] = None
+        # Why the last link failed, until the next attempt: {"kind", "message"}.
+        self._problem: Optional[dict] = None
         self._lock = asyncio.Lock()
         self._status_lock = asyncio.Lock()
         self._bringup: Optional[asyncio.Future] = None
@@ -137,6 +186,9 @@ class PS5Service:
         # Called with the keyboard state whenever the console opens, edits or
         # closes its on-screen keyboard (e.g. to push it to web clients).
         self.keyboard_listeners: List[Callable[[dict], None]] = []
+        # Called when the session ends or a wake/link finishes, so pages learn of
+        # it at once instead of at their next poll.
+        self.state_listeners: List[Callable[[], None]] = []
         # Bumped by close_keyboard, so a text request still waiting for the
         # keyboard to open (a cancelled shortcut) gives up instead of typing.
         self._text_generation = 0
@@ -160,7 +212,11 @@ class PS5Service:
 
     @property
     def phase(self) -> str | None:
-        """``"waking"`` or ``"linking"`` during a bring-up, otherwise None."""
+        """What a running bring-up is doing, otherwise None.
+
+        ``waking``, ``linking``, ``clearing`` (waiting for the console to drop an
+        old session), ``resetting`` or ``resting``.
+        """
         return self._phase if self.linking else None
 
     @property
@@ -267,14 +323,43 @@ class PS5Service:
         self._unreleased_buttons.clear()
         self._unreleased_sticks.clear()
 
+    def _end_session(self) -> None:
+        """Close the library session, if any, and start the cooldown."""
+        if self.device.session is not None:
+            self._ended_at = time.monotonic()
+        teardown.release(self.device)
+
+    async def _wait_for_cooldown(self) -> None:
+        if self._ended_at is None:
+            return
+        left = self._ended_at + self.cooldown - time.monotonic()
+        if left > 0:
+            _LOGGER.info("Giving the console %.1fs to finish the last session", left)
+            linking = self._phase == "linking"  # "resting" must stay: it refuses input
+            if linking:
+                self._phase = "clearing"
+            await asyncio.sleep(left)
+            if linking:
+                self._phase = "linking"
+
     def _drop_session(self) -> None:
         # Not via _is_ready(): a session that died on its own still had it open.
         state = keyboard.state_of(self.device.session)
         was_open = state is not None and state.is_open
-        self.device.disconnect()
+        was_ready = self._is_ready()
+        self._end_session()
         self._forget_inputs()
         if was_open:  # tell pages to hide their text field
             self._notify_keyboard({"open": False})
+        if was_ready:
+            self._notify_state()
+
+    def _notify_state(self) -> None:
+        for listener in list(self.state_listeners):
+            try:
+                listener()
+            except Exception:
+                _LOGGER.exception("State listener failed")
 
     # ------------------------------------------------------------------ status
     async def _poll_status(self) -> dict:
@@ -306,6 +391,7 @@ class PS5Service:
         task = asyncio.ensure_future(coro)
         # Mark any failure as retrieved even if every waiter has gone away.
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        task.add_done_callback(lambda t: self._notify_state())
         self._bringup = task
         return task
 
@@ -332,15 +418,21 @@ class PS5Service:
         _LOGGER.info("Console is in rest mode; sending wakeup")
         previous, self._phase = self._phase, "waking"
         try:
-            self.device.wakeup(user=self.user)  # quick DDP packet
-            # The library's loop only checks its timeout between status polls.
-            try:
-                woke = await asyncio.wait_for(
-                    self.device.async_wait_for_wakeup(self.wake_timeout),
-                    self.wake_timeout + self.status_timeout,
-                )
-            except TimeoutError:
-                woke = False
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + self.wake_timeout
+            woke = False
+            while not woke and (left := deadline - loop.time()) > 0:
+                # One packet is not enough: it can get lost, and a console that
+                # has only just entered rest mode ignores it.
+                self.device.wakeup(user=self.user)
+                wait = min(left, WAKE_RESEND)
+                # The library's loop only checks its timeout between status polls.
+                try:
+                    woke = await asyncio.wait_for(
+                        self.device.async_wait_for_wakeup(wait), wait + self.status_timeout
+                    )
+                except TimeoutError:
+                    woke = False
             if not woke:
                 raise PS5Error("Timed out waiting for the console to wake.")
         finally:
@@ -354,8 +446,149 @@ class PS5Service:
             await self._wake()
             await self._poll_status()
 
+    # ---------------------------------------------------- rest mode and link reset
+    async def _signed_in_session(self):
+        """A session whose control channel is up, even if it never gets ready.
+
+        A stuck console still signs us in and still obeys rest mode, so this
+        does not wait for the session id that a normal link needs.
+        """
+        if self._is_ready():
+            return self.device.session, None
+        self._drop_session()
+        session = self.device.create_session(
+            self.user, loop=asyncio.get_running_loop(), receiver=None
+        )
+        if session is None:
+            raise self._not_registered_error()
+        start = asyncio.ensure_future(self.device.connect())
+        start.add_done_callback(lambda t: t.cancelled() or t.exception())
+        try:
+            deadline = asyncio.get_running_loop().time() + self.connect_timeout
+            while not (session.is_running and session._protocol is not None):
+                if start.done():
+                    if not start.result():
+                        raise self._start_error(session)
+                    break
+                if asyncio.get_running_loop().time() > deadline:
+                    raise PS5Error("Timed out signing in to the console.")
+                await asyncio.sleep(0.05)
+        except BaseException:
+            start.cancel()
+            raise
+        return session, start
+
+    async def _enter_rest(self) -> None:
+        """Put a console that is on into rest mode and wait until it is there."""
+        start = None
+        try:
+            loop = asyncio.get_running_loop()
+            if not self._is_ready():
+                await self._wait_for_cooldown()
+            deadline = loop.time() + self.busy_timeout
+            while True:
+                try:
+                    session, start = await self._signed_in_session()
+                    break
+                except (ConsoleOccupied, PortClosed):
+                    if loop.time() + BUSY_RETRY_DELAY > deadline:
+                        raise
+                    self._end_session()
+                    await asyncio.sleep(BUSY_RETRY_DELAY)
+            session._send(session._build_msg(Session.MessageType.STANDBY))
+            _LOGGER.info("Asked the console to enter rest mode")
+            deadline = loop.time() + REST_TIMEOUT
+            while not (await self._poll_status() and not self.device.is_on):
+                if loop.time() > deadline:
+                    raise PS5Error("The console did not enter rest mode.")
+                await asyncio.sleep(1.0)
+        finally:
+            if start is not None:
+                start.cancel()
+            self._drop_session()
+
+    async def _standby_flow(self) -> None:
+        self._phase, self._problem = "resting", None
+        with _library_errors("put the console in rest mode"):
+            if not await self._poll_status():
+                raise self._unreachable_error()
+            if self.device.is_on:
+                await self._enter_rest()
+
+    async def _reset_flow(self) -> None:
+        self._phase, self._problem = "resetting", None
+        try:
+            with _library_errors("reset the link"):
+                if not await self._poll_status():
+                    raise self._unreachable_error()
+                if self.device.is_on:
+                    await self._enter_rest()
+                    await asyncio.sleep(REST_SETTLE)
+        except PS5Error as exc:
+            self._remember_problem(exc)
+            raise
+        await self._link_flow(True)
+
+    def _remember_problem(self, exc: PS5Error) -> None:
+        self._problem = {"kind": getattr(exc, "problem", "error"), "message": str(exc)}
+
+    def _not_registered_error(self) -> PS5Error:
+        return PS5Error(
+            f"Could not create session. Is user '{self.user}' registered with this console?"
+        )
+
+    @staticmethod
+    def _start_error(session) -> PS5Error:
+        """Explain why the library's ``start()`` gave up."""
+        error = str(getattr(session, "error", "") or "unknown error")
+        if error == _IN_USE:
+            return ConsoleOccupied(_OCCUPIED_TEXT)
+        if error == _CRASHED:
+            return ConsoleStuck(_STUCK_TEXT)
+        return PS5Error(f"Session failed to start: {error}")
+
+    async def _open_session(self) -> None:
+        """One attempt at a ready session. The caller cleans up after a failure."""
+        loop = asyncio.get_running_loop()
+        sess = self.device.create_session(self.user, loop=loop, receiver=None)
+        if sess is None:
+            raise self._not_registered_error()
+        if self.enable_keyboard:
+            keyboard.attach(sess, self._keyboard_changed)
+        # The library's start() can wait forever: a stuck console signs us in but
+        # never sends a session id.
+        try:
+            started = await asyncio.wait_for(self.device.connect(), self.connect_timeout)
+        except TimeoutError:
+            if getattr(sess, "is_running", False) and not getattr(sess, "session_id", b""):
+                raise ConsoleStuck(_STUCK_TEXT) from None
+            raise PS5Error("Timed out connecting to the console.") from None
+        if not started:
+            raise self._start_error(sess)
+        if not await self.device.async_wait_for_session(self.session_timeout):
+            raise PS5Error("Timed out waiting for the session to become ready.")
+
+    async def _open_session_when_free(self) -> None:
+        """Open a session, waiting out one the console has not let go of yet."""
+        await self._wait_for_cooldown()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.busy_timeout
+        while True:
+            try:
+                await self._open_session()
+                return
+            except (ConsoleOccupied, PortClosed) as exc:
+                self._end_session()
+                if loop.time() + BUSY_RETRY_DELAY > deadline:
+                    if isinstance(exc, PortClosed):  # it is on, yet refuses Remote Play
+                        raise ConsoleStuck(_STUCK_TEXT) from exc
+                    raise
+                self._phase = "clearing"
+                _LOGGER.info("Console is not free yet (%s); trying again", type(exc).__name__)
+                await asyncio.sleep(BUSY_RETRY_DELAY)
+
     async def _link_flow(self, wake: bool) -> None:
-        self._phase = "linking"
+        self._phase, self._problem = "linking", None
         try:
             with _library_errors("link to the console"):
                 # Drop any dead session and refresh status (also populates the
@@ -370,35 +603,20 @@ class PS5Service:
                         raise PS5Error("Console is off and wake is disabled.")
                     await self._wake()
                     await self._poll_status()
-
-                loop = asyncio.get_running_loop()
-                sess = self.device.create_session(self.user, loop=loop, receiver=None)
-                if sess is None:
-                    raise PS5Error(
-                        f"Could not create session. Is user '{self.user}' registered with this console?"
-                    )
-                if self.enable_keyboard:
-                    keyboard.attach(sess, self._keyboard_changed)
-                # The library's start() can wait forever if the console drops
-                # the connection mid-handshake.
-                try:
-                    started = await asyncio.wait_for(self.device.connect(), self.connect_timeout)
-                except TimeoutError:
-                    raise PS5Error("Timed out connecting to the console.") from None
-                if not started:
-                    err = getattr(self.device.session, "error", "unknown error")
-                    raise PS5Error(f"Session failed to start: {err}")
-                if not await self.device.async_wait_for_session(self.session_timeout):
-                    raise PS5Error("Timed out waiting for the session to become ready.")
+                await self._open_session_when_free()
                 # A new session starts its idle period now, not at the last input.
                 self._touch()
-        except BaseException:
-            self.device.disconnect()
+        except BaseException as exc:
+            self._end_session()
+            if isinstance(exc, PS5Error):
+                self._remember_problem(exc)
+                _LOGGER.warning("Link failed: %s", exc)
             raise
         _LOGGER.info("Warm session ready: %s as %s", self.host, self.user)
 
     async def ensure_connected(self, *, wake: bool = True) -> None:
         """(Re)establish the warm session, joining any wake/link already running."""
+        self._refuse_while_resting()  # linking would wake it straight back up
         if self._is_ready():
             return
         task = self._active_bringup()
@@ -409,7 +627,12 @@ class PS5Service:
         task = self._active_bringup() or self._start_bringup(self._link_flow(wake))
         await self._join(task)
 
+    def _refuse_while_resting(self) -> None:
+        if self.phase == "resting":
+            raise ConsoleBusy("The console is going into rest mode.")
+
     async def _ready_for_input(self) -> None:
+        self._refuse_while_resting()
         if self._is_ready():
             return
         if self.linking:
@@ -420,6 +643,7 @@ class PS5Service:
     async def connect(self) -> dict:
         """Explicitly establish the session (waking the console if needed)."""
         await self.ensure_connected()
+        self._abandoned_at = None  # an explicit link gets the full idle period
         self._touch()
         return self._status_locked()
 
@@ -428,8 +652,42 @@ class PS5Service:
         await self.abort_link()
         async with self._lock:
             self._drop_session()
+            self._problem = None
             _LOGGER.info("Session released on request")
             return self._status_locked()
+
+    async def standby(self) -> dict:
+        """Put the console into rest mode, linking briefly if needed."""
+        await self.abort_link()
+        await self._join(self._start_bringup(self._standby_flow()))
+        return self._status_locked()
+
+    async def reset(self) -> dict:
+        """Clear a stuck Remote Play service: rest mode, wake, then link.
+
+        Suspends whatever is running on the console, so only ever on request.
+        """
+        await self.abort_link()
+        await self._join(self._start_bringup(self._reset_flow()))
+        return self._status_locked()
+
+    # ------------------------------------------------------------ open pages
+    def client_opened(self) -> None:
+        self._clients += 1
+        self._abandoned_at = None
+
+    def client_closed(self) -> None:
+        self._clients = max(0, self._clients - 1)
+        if self._clients == 0:
+            self._abandoned_at = asyncio.get_running_loop().time()
+
+    def _idle_for(self) -> tuple[float, float]:
+        """How long the session has been unused, and how long is allowed."""
+        now = asyncio.get_running_loop().time()
+        if self._clients == 0 and self._abandoned_at is not None:
+            since = max(self._last_activity, self._abandoned_at)
+            return now - since, min(self.idle_timeout, ABANDONED_TIMEOUT)
+        return now - self._last_activity, self.idle_timeout
 
     # ----------------------------------------------------------------- actions
     async def tap(self, names: Iterable[str], *, delay: float = 0.1, gap: float = 0.08) -> List[str]:
@@ -625,7 +883,7 @@ class PS5Service:
             return
         try:
             while True:
-                await asyncio.sleep(min(self.idle_timeout, 15.0))
+                await asyncio.sleep(min(self.idle_timeout, 5.0))
                 await self._release_if_idle()
         except asyncio.CancelledError:
             pass
@@ -636,22 +894,23 @@ class PS5Service:
                 await self._retry_releases()
         if not self._is_ready() or self.linking or self._client_is_holding():
             return
-        idle = asyncio.get_running_loop().time() - self._last_activity
-        if idle < self.idle_timeout:
+        idle, allowed = self._idle_for()
+        if idle < allowed:
             return
         async with self._lock:
-            idle = asyncio.get_running_loop().time() - self._last_activity
+            idle, allowed = self._idle_for()
             if (
                 self._is_ready()
                 and not self.linking
                 and not self._client_is_holding()
-                and idle >= self.idle_timeout
+                and idle >= allowed
             ):
                 self._drop_session()
                 _LOGGER.info("Released idle session after %.0fs", idle)
 
     async def wake(self) -> dict:
         task = self._active_bringup()
+        self._refuse_while_resting()
         await self._join(task if task is not None else self._start_bringup(self._wake_flow()))
         return self._status_locked()
 
@@ -674,6 +933,7 @@ class PS5Service:
             "reachable": reachable,
             "linking": self.linking,
             "phase": self.phase,
+            "problem": None if self.linking or self._is_ready() else self._problem,
             "on": reachable and self.device.is_on,
             "status": self.device.status_name if reachable else "unreachable",
             "app": self.device.app_name if reachable else None,

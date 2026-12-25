@@ -10,6 +10,8 @@ Endpoints (JSON):
     POST /api/logout       -> ends this browser's session
     GET  /api/status       -> console + session status            (auth)
     POST /api/wake         -> wake console from rest               (auth)
+    POST /api/standby      -> put the console in rest mode         (auth)
+    POST /api/reset        -> clear a stuck link: rest, wake, link (auth)
     POST /api/tap          {buttons:[...], delay?, gap?}           (auth)
     POST /api/press        {button}                                (auth)
     POST /api/release      {button}                                (auth)
@@ -35,6 +37,7 @@ import json
 import logging
 import math
 import os
+import pathlib
 import weakref
 from typing import Dict, List, Optional, Set, Tuple, Union
 
@@ -57,6 +60,7 @@ from .service import MAX_KEYBOARD_WAIT, ConsoleBusy, PS5Service, clamp_unit
 from .webui import INDEX_HTML
 
 _LOGGER = logging.getLogger(__name__)
+ASSETS = pathlib.Path(__file__).parent / "assets"
 
 _PROTECTED_PREFIXES = ("/api/", "/ws")
 # Login and logout authenticate themselves; /api/buttons is the healthcheck.
@@ -433,6 +437,14 @@ async def handle_disconnect(request: web.Request) -> web.Response:
     return await _run_action(_service(request).disconnect())
 
 
+async def handle_standby(request: web.Request) -> web.Response:
+    return await _run_action(_service(request).standby())
+
+
+async def handle_reset(request: web.Request) -> web.Response:
+    return await _run_action(_service(request).reset())
+
+
 async def handle_tap(request: web.Request) -> web.Response:
     data = await _json_body(request)
     buttons = _buttons(data)
@@ -480,11 +492,13 @@ _MANIFEST = {
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
-    "orientation": "portrait",
+    "orientation": "any",
     "background_color": "#07070c",
     "theme_color": "#07070c",
     "icons": [
-        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"},
+        {"src": "/icon-180.png", "sizes": "180x180", "type": "image/png"},
+        {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml"},
     ],
 }
 
@@ -504,9 +518,11 @@ _ICON_SVG = (
 # (HTTPS / localhost) — e.g. behind Tailscale Serve — so over a bare HTTP LAN
 # it never runs. Present so the app is a real installable PWA when fronted by TLS.
 _SW_JS = """\
-const CACHE = 'ps5rmtctl-v1';
+const CACHE = 'ps5rmtctl-v2';
 self.addEventListener('install', (e) => self.skipWaiting());
-self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('activate', (e) => e.waitUntil(caches.keys()
+  .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+  .then(() => self.clients.claim())));
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (url.pathname === '/icon.svg' || url.pathname === '/manifest.webmanifest') {
@@ -525,6 +541,12 @@ async def handle_manifest(request: web.Request) -> web.Response:
 
 async def handle_icon(request: web.Request) -> web.Response:
     return web.Response(text=_ICON_SVG, content_type="image/svg+xml")
+
+
+async def handle_png_icon(request: web.Request) -> web.Response:
+    # iOS ignores SVG home-screen icons and falls back to a page screenshot.
+    data = (ASSETS / f"icon-{request.match_info['size']}.png").read_bytes()
+    return web.Response(body=data, content_type="image/png", headers={"Cache-Control": "max-age=86400"})
 
 
 async def handle_sw(request: web.Request) -> web.Response:
@@ -740,6 +762,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     gate = _LinkGate(service, ws, owner)
     sockets = request.app["websockets"]
     sockets[ws] = request.get("session_id")
+    service.client_opened()
     _LOGGER.info("WebSocket client connected: %s", client)
     try:
         async for msg in ws:
@@ -772,6 +795,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             await service.release_owner(owner)
         except PS5Error:
             pass
+        finally:
+            service.client_closed()
         _LOGGER.info("WebSocket client disconnected: %s", client)
     return ws
 
@@ -812,6 +837,8 @@ def build_app(
         web.post("/api/wake", handle_wake),
         web.post("/api/connect", handle_connect),
         web.post("/api/disconnect", handle_disconnect),
+        web.post("/api/standby", handle_standby),
+        web.post("/api/reset", handle_reset),
         web.post("/api/tap", handle_tap),
         web.post("/api/press", handle_press),
         web.post("/api/release", handle_release),
@@ -822,12 +849,18 @@ def build_app(
         web.get("/ws", handle_ws),
         web.get("/manifest.webmanifest", handle_manifest),
         web.get("/icon.svg", handle_icon),
+        web.get("/icon-{size:180|512}.png", handle_png_icon),
         web.get("/sw.js", handle_sw),
     ])
 
     def _push_keyboard(state: dict) -> None:
+        _push({"keyboard": state})
+
+    def _push_changed() -> None:
+        _push({"changed": True})
+
+    def _push(message: dict) -> None:
         # Called from the session's network callback: send without blocking it.
-        message = {"keyboard": state}
         for ws in list(app["websockets"]):
             if not ws.closed:
                 task = asyncio.ensure_future(_send_quietly(ws, message))
@@ -839,6 +872,7 @@ def build_app(
     async def _on_startup(app: web.Application):
         app["idle_task"] = asyncio.ensure_future(service.run_idle_watcher())
         service.keyboard_listeners.append(_push_keyboard)
+        service.state_listeners.append(_push_changed)
 
     async def _on_shutdown(app: web.Application):
         # Without this, open sockets hold the process up past Docker's stop
@@ -850,6 +884,8 @@ def build_app(
     async def _on_cleanup(app: web.Application):
         if _push_keyboard in service.keyboard_listeners:
             service.keyboard_listeners.remove(_push_keyboard)
+        if _push_changed in service.state_listeners:
+            service.state_listeners.remove(_push_changed)
         task = app.get("idle_task")
         if task:
             task.cancel()

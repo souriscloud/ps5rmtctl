@@ -115,6 +115,10 @@ class _FakeController:
 class _FakeSession:
     is_ready = True
     error = ""
+    stopped = False
+
+    def stop(self):
+        self.stopped = True
 
 
 class _FakeDevice:
@@ -167,7 +171,7 @@ GOOD_TOKEN = "a-sufficiently-long-token"
 def _fake_service(on=False):
     from ps5rmtctl.service import PS5Service
 
-    service = PS5Service("192.0.2.1", "u", idle_timeout=0)
+    service = PS5Service("192.0.2.1", "u", idle_timeout=0, cooldown=0)
     service.ps5.device = _FakeDevice(on=on)
     return service, service.ps5.device
 
@@ -540,7 +544,7 @@ def test_webui_uses_cookie_session():
     assert "prefSet('mode'" in html and "prefSet('shortcuts'" in html
     assert html.count("prefSet('shortcuts'") == 2  # saving, and seeding the app shortcuts
     assert "prefSet('apps-seeded', APPS_SEEDED)" in html
-    assert html.count("prefSet(") == 5  # the definition plus those four
+    assert html.count("prefSet(") == 7  # the definition, those four and two settings
     assert "Bearer" not in html and "/ws?token" not in html
     assert 'id="signin-form"' in html and "/api/login" in html and "/api/logout" in html
 
@@ -1702,6 +1706,479 @@ def test_webui_has_text_entry_and_app_shortcuts():
     assert "lastStatus.keyboard_enabled && !keyboardEnabled" in html
     assert html.count("seedAppShortcuts()") == 2
     assert "if (me.texting) send({ action: 'keyboard', accept: false })" in html
+
+
+# ------------------------------------------------------ ending sessions properly
+class _Console:
+    """A loopback stand-in for the console's control and stream ports."""
+
+    async def __aenter__(self):
+        import asyncio
+        import socket
+
+        loop = asyncio.get_running_loop()
+        self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.udp.bind(("127.0.0.1", 0))
+        self.udp.setblocking(False)
+        self.server = await asyncio.start_server(self._accept, "127.0.0.1", 0)
+        self.hung_up = asyncio.Event()
+        self.session = await self._live_session(loop)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.udp.close()
+        self.server.close()
+
+    async def _accept(self, reader, writer):
+        await reader.read()  # returns once the client closes the connection
+        self.hung_up.set()
+        writer.close()
+
+    async def _live_session(self, loop):
+        """A real library session, in the state it has once a link is up."""
+        import asyncio
+        import socket
+
+        from pyremoteplay.session import Session
+        from pyremoteplay.stream import RPStream
+
+        session = Session("127.0.0.1", {}, loop=loop)
+        session._ready_event, session._stop_event = asyncio.Event(), asyncio.Event()
+        session._sock = socket.create_connection(self.server.sockets[0].getsockname())
+        session._sock.setblocking(False)
+        _, session._protocol = await loop.connect_accepted_socket(
+            lambda: Session._Protocol(session), session._sock
+        )
+        self.stream = session._stream = RPStream(session, session._stop_event)
+        self.stream._port = self.udp.getsockname()[1]
+        await self.stream.async_connect()
+        await self.datagram()  # INIT
+        session._state = Session.State.READY
+        return session
+
+    async def datagram(self):
+        import asyncio
+
+        loop = asyncio.get_running_loop()
+        return await asyncio.wait_for(loop.sock_recv(self.udp, 4096), 1)
+
+    async def assert_ended(self):
+        import asyncio
+
+        assert b"Client Disconnecting" in await self.datagram()
+        await asyncio.wait_for(self.hung_up.wait(), 1)
+        assert self.stream._protocol.transport.is_closing()
+
+
+def _install_teardown():
+    from ps5rmtctl import teardown
+
+    teardown.install()
+    return teardown
+
+
+def test_stop_tells_the_console_and_closes_both_sockets():
+    import asyncio
+
+    _install_teardown()
+
+    async def scenario():
+        async with _Console() as console:
+            console.session.stop()
+            console.session.stop()  # repeating it is harmless
+            assert console.session.is_stopped
+            await console.assert_ended()
+
+    asyncio.run(scenario())
+
+
+def test_session_the_console_ended_first_is_still_closed():
+    import asyncio
+    import types
+
+    teardown = _install_teardown()
+
+    async def scenario():
+        async with _Console() as console:
+            console.session.stop_event.set()  # what a DISCONNECT from the host does
+            device = types.SimpleNamespace(session=console.session, disconnect=lambda: None)
+            teardown.release(device)
+            await console.assert_ended()
+
+    asyncio.run(scenario())
+
+
+def test_stopping_mid_network_test_opens_no_new_stream():
+    import asyncio
+
+    from pyremoteplay.session import Session
+
+    _install_teardown()
+
+    async def scenario():
+        session = Session("127.0.0.1", {}, loop=asyncio.get_running_loop())
+        session._ready_event, session._stop_event = asyncio.Event(), asyncio.Event()
+        session._session_id = b"sid"
+        session._start_stream()  # its socket is not open yet when we stop
+        test = session._stream
+        assert test.is_test
+        session.stop()
+        await asyncio.sleep(0.05)
+        assert session._stream is None and test._protocol is None
+
+    asyncio.run(scenario())
+
+
+def test_sign_in_finishing_after_a_cancel_is_hung_up():
+    import socket
+
+    from pyremoteplay.session import Session
+
+    teardown = _install_teardown()
+    ours, theirs = socket.socketpair()
+    session = Session("127.0.0.1", {})
+    original = teardown._original_authenticate
+
+    def slow_sign_in(self, nonce):
+        self.stop()  # the user pressed Stop while the request was in flight
+        self._sock = ours
+        return True
+
+    teardown._original_authenticate = slow_sign_in
+    try:
+        assert session._authenticate(b"") is False
+    finally:
+        teardown._original_authenticate = original
+    theirs.settimeout(1)
+    assert theirs.recv(1) == b"" and ours.fileno() == -1
+    theirs.close()
+
+
+def _with_quick_retries(func):
+    def run():
+        from ps5rmtctl import service
+
+        saved = service.BUSY_RETRY_DELAY, service.REST_SETTLE
+        service.BUSY_RETRY_DELAY, service.REST_SETTLE = 0.01, 0
+        try:
+            func()
+        finally:
+            service.BUSY_RETRY_DELAY, service.REST_SETTLE = saved
+
+    run.__name__ = func.__name__
+    return run
+
+
+@_with_quick_retries
+def test_link_waits_out_a_session_the_console_has_not_dropped():
+    import asyncio
+
+    from requests.exceptions import ConnectionError as PortClosed
+
+    from ps5rmtctl.service import _IN_USE
+
+    service, device = _fake_service(on=True)
+    outcomes, sessions, phases = [_IN_USE, PortClosed("refused"), None], [], []
+
+    async def connect():
+        sessions.append(device.session)
+        phases.append(service.phase)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        device.session.error = outcome or ""
+        return outcome is None
+
+    device.connect = connect
+
+    async def scenario():
+        await asyncio.wait_for(service.connect(), 1)
+        status = await service.status()
+        assert status["session_ready"] and status["problem"] is None
+
+    asyncio.run(scenario())
+    assert phases == ["linking", "clearing", "clearing"]
+    assert [s.stopped for s in sessions] == [True, True, False]  # no attempt leaks
+
+
+def test_relinking_waits_for_the_console_to_finish_the_last_session():
+    import asyncio
+    import time
+
+    service, device = _fake_service(on=True)
+    service.cooldown = 0.1
+
+    async def scenario():
+        start = time.monotonic()
+        await service.connect()
+        assert time.monotonic() - start < 0.05  # nothing to wait for
+        await service.disconnect()
+        relink = asyncio.ensure_future(service.connect())
+        await asyncio.sleep(0.05)
+        assert device.connects == 1 and service.phase == "clearing"
+        await asyncio.wait_for(relink, 1)
+        assert device.connects == 2
+
+    asyncio.run(scenario())
+
+
+@_with_quick_retries
+def test_link_problems_are_named_until_the_next_attempt():
+    import asyncio
+
+    from ps5rmtctl.core import PS5Error
+    from ps5rmtctl.service import _IN_USE
+
+    service, device = _fake_service(on=True)
+    service.busy_timeout = 0.03
+    service.connect_timeout = 0.05
+
+    async def occupied():
+        device.session.error = _IN_USE
+        return False
+
+    async def signed_in_but_silent():
+        device.session.is_running, device.session.session_id = True, b""
+        await asyncio.Event().wait()
+
+    async def fails_with(kind):
+        try:
+            await asyncio.wait_for(service.connect(), 1)
+        except PS5Error:
+            assert (await service.status())["problem"]["kind"] == kind
+        else:
+            raise AssertionError("linked")
+
+    async def scenario():
+        device.connect = occupied
+        await fails_with("occupied")
+        device.connect = signed_in_but_silent
+        await fails_with("stuck")
+        await service.disconnect()  # dismissing it
+        assert (await service.status())["problem"] is None
+
+    asyncio.run(scenario())
+
+
+class _RestingSession(_FakeSession):
+    """A console that signs us in; it only becomes ready when not stuck."""
+
+    is_running = True
+    session_id = b""
+    _protocol = object()
+
+    def __init__(self, device, ready):
+        self.device, self.is_ready = device, ready
+
+    def _build_msg(self, msg_type, payload=b""):
+        return msg_type
+
+    def _send(self, message):
+        assert message == 0x50  # STANDBY
+        self.device.is_on = False
+
+
+@_with_quick_retries
+def test_reset_rests_wakes_and_links_a_stuck_console():
+    import asyncio
+
+    service, device = _fake_service(on=True)
+    stuck = True
+
+    def create_session(user, loop=None, receiver=None):
+        device.session = _RestingSession(device, ready=not stuck)
+        return device.session
+
+    async def connect():
+        if stuck:
+            await asyncio.Event().wait()
+        return True
+
+    def wakeup(user=None):
+        nonlocal stuck
+        stuck = False
+        device.wakeups += 1
+        device.is_on = True
+
+    device.create_session, device.connect, device.wakeup = create_session, connect, wakeup
+
+    async def scenario():
+        status = await asyncio.wait_for(service.reset(), 2)
+        assert status["session_ready"] and device.wakeups == 1
+
+    asyncio.run(scenario())
+
+
+def test_wakeup_is_repeated_until_the_console_answers():
+    import asyncio
+
+    from ps5rmtctl import service as module
+
+    service, device = _fake_service(on=False)
+
+    def ignored_at_first(user=None):
+        device.wakeups += 1
+        device.is_on = device.wakeups >= 3
+
+    async def wait_for_wakeup(timeout):
+        await asyncio.sleep(timeout)
+        return device.is_on
+
+    device.wakeup, device.async_wait_for_wakeup = ignored_at_first, wait_for_wakeup
+    saved, module.WAKE_RESEND = module.WAKE_RESEND, 0.01
+    try:
+        asyncio.run(asyncio.wait_for(service.wake(), 1))
+    finally:
+        module.WAKE_RESEND = saved
+    assert device.wakeups == 3
+
+
+def test_rest_mode_releases_the_session_and_input_does_not_undo_it():
+    import asyncio
+
+    from ps5rmtctl.service import ConsoleBusy
+
+    service, device = _fake_service(on=True)
+    device.create_session = lambda user, loop=None, receiver=None: (
+        setattr(device, "session", _RestingSession(device, ready=True)) or device.session
+    )
+    going = None
+
+    async def scenario():
+        nonlocal going
+        going = asyncio.Event()
+        await service.connect()
+        poll = service._poll_status
+
+        async def slow_poll():
+            await going.wait()
+            return await poll()
+
+        service._poll_status = slow_poll
+        rest = asyncio.ensure_future(service.standby())
+        await asyncio.sleep(0.01)
+        for attempt in (service.press("x"), service.connect(), service.wake()):
+            try:
+                await asyncio.wait_for(attempt, 0.5)
+            except ConsoleBusy:
+                continue
+            raise AssertionError("woke a console that was going to rest")
+        going.set()
+        status = await asyncio.wait_for(rest, 1)
+        assert status["on"] is False and status["session_ready"] is False
+
+    asyncio.run(scenario())
+    assert device.wakeups == 0
+
+
+def test_input_cannot_undo_rest_mode_during_the_cooldown():
+    import asyncio
+
+    from ps5rmtctl.service import ConsoleBusy
+
+    service, device = _fake_service(on=True)
+    service.cooldown = 0.1
+    device.create_session = lambda user, loop=None, receiver=None: (
+        setattr(device, "session", _RestingSession(device, ready=True)) or device.session
+    )
+
+    async def scenario():
+        await service.connect()
+        await service.disconnect()
+        rest = asyncio.ensure_future(service.standby())
+        await asyncio.sleep(0.03)
+        try:
+            await asyncio.wait_for(service.press("x"), 1)
+        except ConsoleBusy:
+            pass
+        else:
+            raise AssertionError("input accepted while going to rest")
+        assert (await asyncio.wait_for(rest, 1))["on"] is False
+
+    asyncio.run(scenario())
+    assert device.wakeups == 0
+
+
+def test_pages_hear_at_once_when_the_session_ends():
+    import asyncio
+
+    service, _ = _fake_service(on=True)
+
+    async def scenario():
+        async with _client(service) as client:
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            ws = await client.ws_connect("/ws", headers=auth)
+            for path in ("/api/connect", "/api/disconnect"):  # done by someone else
+                assert (await client.post(path, headers=auth)).status == 200
+                assert (await asyncio.wait_for(ws.receive_json(), 1)) == {"changed": True}
+            assert service._clients == 1
+            await ws.close()
+            await asyncio.sleep(0.05)
+            assert service._clients == 0 and service._abandoned_at is not None
+
+    asyncio.run(scenario())
+
+
+def test_png_icons_and_power_endpoints():
+    import asyncio
+
+    service, device = _fake_service(on=False)
+
+    async def scenario():
+        async with _client(service) as client:
+            for size in (180, 512):
+                icon = await client.get(f"/icon-{size}.png")
+                assert icon.content_type == "image/png"
+                assert (await icon.read()).startswith(b"\x89PNG")
+            assert (await client.get("/icon-1.png")).status == 404
+            for path in ("/api/standby", "/api/reset"):
+                assert (await client.post(path)).status == 401
+            auth = {"Authorization": f"Bearer {GOOD_TOKEN}"}
+            assert (await client.post("/api/standby", headers=auth)).status == 200
+
+    asyncio.run(scenario())
+    assert device.wakeups == 0 and device.connects == 0  # already resting
+
+
+def test_webui_explains_link_problems_and_confirms_disruptive_actions():
+    from ps5rmtctl.webui import INDEX_HTML as html
+
+    for element in ("alert-retry", "alert-reset", "menu-reset", "confirm-ok", "set-awake"):
+        assert f'id="{element}"' in html, element
+    # Rest mode and reset suspend whatever is running, so both ask first.
+    assert html.index("await ask('Put the PS5 in rest mode?'") < html.index("bringUp('/api/standby'")
+    assert html.index("await ask('Reset the PS5 link?'") < html.index("bringUp('/api/reset'")
+    assert html.count("'/api/standby'") == 1 and html.count("'/api/reset'") == 1
+
+
+def test_session_is_released_soon_after_the_last_page_closes():
+    import asyncio
+
+    from ps5rmtctl import service as module
+
+    service, _ = _fake_service(on=True)
+    service.idle_timeout = 60
+    saved, module.ABANDONED_TIMEOUT = module.ABANDONED_TIMEOUT, 0.02
+
+    async def scenario():
+        service.client_opened()
+        service.client_opened()
+        await service.connect()
+        service.client_closed()
+        await asyncio.sleep(0.03)
+        await service._release_if_idle()
+        assert service.session_ready  # another page is still open
+        service.client_closed()
+        await service._release_if_idle()
+        assert service.session_ready  # a page reload must not drop the link
+        await asyncio.sleep(0.03)
+        await service._release_if_idle()
+        assert not service.session_ready
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        module.ABANDONED_TIMEOUT = saved
 
 
 def _run():

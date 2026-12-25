@@ -25,3 +25,6 @@ ps5rmtctl = "ps5rmtctl.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["ps5rmtctl*"]
+
+[tool.setuptools.package-data]
+ps5rmtctl = ["assets/*.png"]

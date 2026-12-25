@@ -22,7 +22,7 @@ from pyremoteplay.device import RPDevice
 from pyremoteplay.oauth import get_login_url, get_user_account
 from pyremoteplay.profile import Profiles, format_user_account
 
-from . import config
+from . import config, teardown
 from .buttons import resolve
 
 _LOGGER = logging.getLogger(__name__)
@@ -73,6 +73,7 @@ class PS5:
 
     def __init__(self, host: str, user: Optional[str] = None):
         config.init_profiles()
+        teardown.install()
         self.host = host
         self.user = user
         self.device = RPDevice(host)
@@ -189,16 +190,17 @@ class PS5:
             raise PS5Error(
                 f"Could not create session. Is user '{self.user}' registered with this console?"
             )
-        if not await self.device.connect():
-            err = getattr(self.device.session, "error", "unknown error")
-            raise PS5Error(f"Session failed to start: {err}")
-        if not await self.device.async_wait_for_session(timeout):
-            self.device.disconnect()
-            raise PS5Error("Timed out waiting for the session to become ready.")
         try:
+            if not await self.device.connect():
+                err = getattr(self.device.session, "error", "unknown error")
+                raise PS5Error(f"Session failed to start: {err}")
+            if not await self.device.async_wait_for_session(timeout):
+                raise PS5Error("Timed out waiting for the session to become ready.")
             yield self.device.controller
         finally:
-            self.device.disconnect()
+            teardown.release(self.device)
+            # Let the event loop flush the goodbye before asyncio.run() ends it.
+            await asyncio.sleep(0.1)
 
     # ----------------------------------------------------------- button helpers
     async def tap(self, *names: str, delay: float = 0.1, gap: float = 0.12) -> None:

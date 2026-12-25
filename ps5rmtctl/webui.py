@@ -19,7 +19,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="theme-color" content="#07070c">
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="apple-touch-icon" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon-180.png">
 <link rel="icon" href="/icon.svg">
 <title>PS5 Remote</title>
 <script>
@@ -106,6 +106,20 @@ INDEX_HTML = r"""<!DOCTYPE html>
     animation:slide 1.1s ease-in-out infinite alternate; }
   @keyframes slide { from { margin-left:0; } to { margin-left:65%; } }
 
+  #menu-btn { appearance:none; flex:0 0 auto; width:40px; height:40px; border-radius:12px; cursor:pointer;
+    color:var(--txt); background:var(--glass); border:1px solid var(--glass-brd);
+    display:flex; align-items:center; justify-content:center; }
+  #menu-btn svg { width:19px; height:19px; }
+
+  /* why linking failed, and what to do about it */
+  .alert { display:flex; flex-direction:column; gap:9px; padding:11px 12px; border-radius:13px;
+    background:rgba(251,113,133,.1); border:1px solid rgba(251,113,133,.42); }
+  .alert p { margin:0; font-size:13px; line-height:1.4; font-weight:600; }
+  .alert div { display:flex; gap:8px; }
+  .alert button { flex:1; min-height:40px; border-radius:10px; cursor:pointer; padding:0 10px;
+    font-size:13px; font-weight:700; color:var(--txt); background:rgba(255,255,255,.08); border:1px solid var(--glass-brd); }
+  .alert button.primary { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
+
   .actions { display:flex; gap:10px; }
   .sys { flex:1; min-height:40px; appearance:none; cursor:pointer; color:var(--txt);
     background:var(--glass); border:1px solid var(--glass-brd); border-radius:14px;
@@ -177,7 +191,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     color:#fff; }
 
   /* analog sticks */
-  .sticks { display:flex; gap:14px; }
+  .sticks { display:flex; align-items:center; gap:14px; }
   .stick { position:relative; flex:1; max-width:clamp(72px,min(30vw,13dvh),138px); aspect-ratio:1/1;
     margin:0 auto; border-radius:50%; touch-action:none; cursor:grab;
     border:1px solid var(--glass-brd);
@@ -195,6 +209,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     box-shadow:inset 0 0 0 1px rgba(255,255,255,.25), 0 0 22px rgba(59,130,246,.55); }
   .stick .lbl { position:absolute; bottom:7px; left:0; right:0; text-align:center;
     font-size:10px; font-weight:700; letter-spacing:.14em; color:var(--muted); pointer-events:none; }
+
+  .clicks { display:flex; flex-direction:column; justify-content:center; gap:9px; flex:0 0 auto; }
+  .clicks .btn { width:46px; height:40px; border-radius:12px; font-size:12.5px; }
 
   .hint { display:none; text-align:center; color:var(--muted); font-size:11.5px; letter-spacing:.02em; }
   html[data-mode="remote"] .hint { display:none !important; }
@@ -234,6 +251,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .media { grid-template-columns:repeat(5,1fr); }
   .nav .btn, .media .btn { min-height:50px; border-radius:13px; flex-direction:column; gap:2px;
     font-size:11.5px; padding:3px 2px; line-height:1.1; }
+  .btn, .palette button, .seq button { font-variant-emoji:text; }
   .nav .btn b, .media .btn b { font-size:17px; line-height:1; }
   .media-note { margin:0; text-align:center; color:var(--muted); font-size:11px; line-height:1.25; }
   /* Short phones (iPhone SE with browser bars): trim so nothing falls below the fold. */
@@ -244,7 +262,16 @@ INDEX_HTML = r"""<!DOCTYPE html>
     .nav .btn, .media .btn { min-height:44px; }
     .chip, .sys { min-height:36px; }
     .shoulders .btn, .system .btn { height:38px; }
+    .controls { gap:7px; }
+    .flash { flex:0 0 0; min-height:0; height:0; }
+    .well { padding:5px; border-radius:22px; }
+    .clicks { flex-direction:row; }
+    .clicks .btn { width:42px; }
+    /* one swipeable row, so the gamepad stays above the fold */
+    html:not([data-mode="remote"]) .shortcuts { flex-wrap:nowrap; overflow-x:auto; scrollbar-width:none; }
+    html:not([data-mode="remote"]) .chip { flex:0 0 auto; }
   }
+  @media (max-width:350px) { .brand { display:none; } .modes { margin-left:0; margin-right:auto; } }
 
   /* shortcuts */
   .shortcuts { display:flex; flex-wrap:wrap; gap:7px; padding:1px; }
@@ -267,6 +294,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     padding:calc(env(safe-area-inset-top) + 20px) calc(env(safe-area-inset-right) + 20px)
       calc(env(safe-area-inset-bottom) + 20px) calc(env(safe-area-inset-left) + 20px); }
   .overlay.show { display:flex; }
+  #confirm { z-index:12; background:rgba(7,7,12,.86); backdrop-filter:blur(8px); -webkit-backdrop-filter:blur(8px); }
+  #signin { z-index:14; }
   #signin form, .sheet { width:100%; max-width:360px; margin:auto; display:flex; flex-direction:column; gap:12px; }
   #signin img { width:58px; height:58px; border-radius:15px; }
   #signin h1, .sheet h2 { margin:0; font-size:21px; }
@@ -284,7 +313,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   .seq { display:flex; flex-wrap:wrap; align-content:flex-start; gap:5px; min-height:64px; max-height:112px;
     overflow-y:auto; padding:8px; border-radius:12px; background:var(--glass); border:1px solid var(--glass-brd); }
-  .seq span { padding:4px 7px; border-radius:7px; font-size:12px; font-weight:700; background:rgba(255,255,255,.1); }
+  .seq button { appearance:none; border:0; min-height:32px; padding:4px 9px; border-radius:8px; cursor:pointer;
+    color:var(--txt); font-size:12px; font-weight:700; background:rgba(255,255,255,.1); }
+  .seq button:active { background:var(--bad); color:#1b0509; }
   .seq em { color:var(--muted); font-size:12.5px; font-style:normal; }
   .count { color:var(--muted); font-size:12px; text-align:right; }
   .palette { display:grid; grid-template-columns:repeat(5,1fr); gap:6px; }
@@ -294,6 +325,21 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .sheet-actions { display:flex; gap:8px; }
   #sc-delete { color:var(--bad); }
   #sc-save { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
+
+  /* menu and confirmation sheets */
+  .sheet p { margin:0; color:var(--muted); font-size:14px; line-height:1.45; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:14px; min-height:52px; padding:8px 14px;
+    border-radius:14px; background:var(--glass); border:1px solid var(--glass-brd); font-size:14px; font-weight:600; }
+  .row small { display:block; margin-top:2px; color:var(--muted); font-size:12px; font-weight:500; line-height:1.35; }
+  .row input { appearance:none; -webkit-appearance:none; flex:0 0 auto; width:46px; height:28px; margin:0; cursor:pointer;
+    border-radius:14px; background:rgba(255,255,255,.16); position:relative; transition:background .16s; }
+  .row input::after { content:""; position:absolute; left:3px; top:3px; width:22px; height:22px; border-radius:50%;
+    background:#fff; transition:transform .16s; }
+  .row input:checked { background:var(--accent); }
+  .row input:checked::after { transform:translateX(18px); }
+  .sheet .sys { min-height:46px; }
+  .danger { color:var(--bad); }
+  #confirm-ok { color:#fff; border-color:transparent; background:linear-gradient(165deg,var(--accent),var(--accent2)); }
 
   /* text entry: shown while the console's on-screen keyboard is open */
   .typebar { position:fixed; z-index:6; left:0; right:0; bottom:0; display:none; gap:8px; align-items:center;
@@ -313,6 +359,39 @@ INDEX_HTML = r"""<!DOCTYPE html>
   .addtext button { flex:0 0 auto; min-height:48px; padding:0 13px; border-radius:13px; cursor:pointer;
     color:var(--txt); font-size:13px; font-weight:700; background:var(--glass); border:1px solid var(--glass-brd); }
 
+  /* phone on its side: two hands, everything on one screen */
+  @media (orientation:landscape) and (max-height:520px) {
+    .wrap { max-width:940px; display:grid; gap:8px 12px; align-content:start;
+      grid-template-columns:auto minmax(0,1fr) minmax(0,1fr);
+      grid-template-areas:"head stat act" "alert alert alert" "main main main" "cuts cuts cuts"; }
+    header { grid-area:head; } .brand { display:none; }
+    .modes { margin-left:0; }
+    .statusbar { grid-area:stat; } .actions { grid-area:act; } .alert { grid-area:alert; }
+    .shortcuts, .runbar { grid-area:cuts; }
+    .hint { display:none; }
+    .controls, html[data-mode="remote"] .tv { grid-area:main; min-height:calc(100dvh - 84px); }
+    .controls { display:grid; gap:8px 18px; align-items:center; justify-items:center;
+      grid-template-columns:auto minmax(0,1fr) auto; grid-template-rows:auto 1fr auto;
+      grid-template-areas:"sh sh sh" "dpad sticks faces" "sys sys sys"; }
+    .controls .flash { display:none; }
+    .controls .main { display:contents; }
+    .shoulders { grid-area:sh; width:100%; } .shoulders .btn { height:42px; }
+    .system { grid-area:sys; width:100%; } .system .btn { height:42px; }
+    .sticks { grid-area:sticks; width:100%; justify-content:center; }
+    .stick { max-width:min(18vw,36dvh); }
+    .cluster { grid-template-columns:repeat(3,min(13.5dvh,60px)); grid-template-rows:repeat(3,min(13.5dvh,60px)); gap:6px; }
+    html[data-mode="remote"] .tv { display:grid; gap:10px 22px; grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);
+      grid-template-rows:1fr 1fr; }
+    .ringbox { grid-row:1 / 3; min-height:0; align-self:stretch; }
+    .nav { align-self:end; } .media { align-self:start; }
+    .nav .btn, .media .btn { min-height:64px; }
+    .media-note { display:none; }
+  }
+
+  @media (prefers-reduced-motion:reduce) {
+    *, *::before, *::after { animation-duration:.01ms !important; transition-duration:.01ms !important; }
+  }
+
   #feedback { pointer-events:none; line-height:1; transform:scale(.6); opacity:0;
     font-size:clamp(46px,15vw,82px); font-weight:800; color:#fff;
     text-shadow:0 6px 40px rgba(59,130,246,.65), 0 2px 10px rgba(0,0,0,.6);
@@ -328,6 +407,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button id="mode-remote" type="button" data-mode="remote">Remote</button>
       <button id="mode-pad" type="button" data-mode="pad">Gamepad</button>
     </div>
+    <button id="menu-btn" type="button" aria-label="Settings" aria-haspopup="dialog">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+        <path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg>
+    </button>
   </header>
 
   <div class="statusbar" id="statusbar" data-state="connecting">
@@ -339,14 +422,22 @@ INDEX_HTML = r"""<!DOCTYPE html>
   <div class="actions">
     <button class="sys" id="link">Link</button>
     <button class="sys" id="wake">Wake</button>
-    <button class="sys" id="logout">Sign out</button>
+  </div>
+
+  <div class="alert" id="alert" role="alert" hidden>
+    <p id="alert-text"></p>
+    <div>
+      <button id="alert-retry" type="button">Try again</button>
+      <button id="alert-reset" type="button">Reset link…</button>
+      <button id="alert-close" type="button">Dismiss</button>
+    </div>
   </div>
 
   <section class="tv" aria-label="TV remote">
     <div class="ringbox"><div class="ring">
       <button class="btn w up" data-btn="UP" aria-label="Up">▲</button>
-      <button class="btn w left" data-btn="LEFT" aria-label="Left">◀</button>
-      <button class="btn w right" data-btn="RIGHT" aria-label="Right">▶</button>
+      <button class="btn w left" data-btn="LEFT" aria-label="Left">◀︎</button>
+      <button class="btn w right" data-btn="RIGHT" aria-label="Right">▶︎</button>
       <button class="btn w down" data-btn="DOWN" aria-label="Down">▼</button>
       <button class="btn ok" data-btn="CROSS" aria-label="OK (Cross)">OK</button>
     </div></div>
@@ -357,11 +448,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <button class="btn" data-btn="OPTIONS" aria-label="Options"><b>≡</b>Options</button>
     </div>
     <div class="media" role="group" aria-label="Media controls">
-      <button class="btn" data-btn="L2" aria-label="L2, rewind in some apps"><b>◀◀</b>L2</button>
-      <button class="btn" data-btn="L1" aria-label="L1, previous in some apps"><b>▮◀</b>L1</button>
-      <button class="btn" data-btn="CROSS" aria-label="Cross, play or pause in most apps"><b>▶❚❚</b>✕</button>
-      <button class="btn" data-btn="R1" aria-label="R1, next in some apps"><b>▶▮</b>R1</button>
-      <button class="btn" data-btn="R2" aria-label="R2, fast-forward in some apps"><b>▶▶</b>R2</button>
+      <button class="btn" data-btn="L2" aria-label="L2, rewind in some apps"><b>◀︎◀︎</b>L2</button>
+      <button class="btn" data-btn="L1" aria-label="L1, previous in some apps"><b>▮◀︎</b>L1</button>
+      <button class="btn" data-btn="CROSS" aria-label="Cross, play or pause in most apps"><b>▶︎❚❚</b>✕</button>
+      <button class="btn" data-btn="R1" aria-label="R1, next in some apps"><b>▶︎▮</b>R1</button>
+      <button class="btn" data-btn="R2" aria-label="R2, fast-forward in some apps"><b>▶︎▶︎</b>R2</button>
     </div>
     <p class="media-note">Sends controller buttons, so results vary by app. No volume or TV power.</p>
   </section>
@@ -380,9 +471,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
       <div class="well">
         <div class="cluster dpad">
           <button class="btn u" data-btn="UP">▲</button>
-          <button class="btn l" data-btn="LEFT">◀</button>
+          <button class="btn l" data-btn="LEFT">◀︎</button>
           <span class="c"></span>
-          <button class="btn r" data-btn="RIGHT">▶</button>
+          <button class="btn r" data-btn="RIGHT">▶︎</button>
           <button class="btn d" data-btn="DOWN">▼</button>
         </div>
       </div>
@@ -399,6 +490,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
     <div class="sticks">
       <div class="stick" data-stick="left"><div class="nub"></div><div class="lbl">L</div></div>
+      <div class="clicks">
+        <button class="btn" data-btn="L3" aria-label="L3 (press left stick)">L3</button>
+        <button class="btn" data-btn="R3" aria-label="R3 (press right stick)">R3</button>
+      </div>
       <div class="stick" data-stick="right"><div class="nub"></div><div class="lbl">R</div></div>
     </div>
 
@@ -410,7 +505,9 @@ INDEX_HTML = r"""<!DOCTYPE html>
     </div>
 
     <div class="hint">
-      <kbd>↑↓←→</kbd> d-pad · <kbd>WASD</kbd>/<kbd>IJKL</kbd> sticks · <kbd>↵</kbd> ✕ · <kbd>⌫</kbd> ○ · <kbd>Tab</kbd> PS · <kbd>Esc</kbd> stop shortcut
+      <kbd>↑↓←→</kbd> d-pad · <kbd>WASD</kbd>/<kbd>IJKL</kbd> sticks · <kbd>↵</kbd>/<kbd>Space</kbd> ✕ · <kbd>⌫</kbd> ○ ·
+      <kbd>C</kbd> □ · <kbd>V</kbd> △ · <kbd>1</kbd> <kbd>2</kbd> L1 L2 · <kbd>9</kbd> <kbd>0</kbd> R1 R2 ·
+      <kbd>P</kbd> Options · <kbd>H</kbd> Home · <kbd>Tab</kbd> PS · <kbd>Esc</kbd> stop shortcut
     </div>
   </div>
 
@@ -449,7 +546,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <h2 id="sc-title">New shortcut</h2>
     <input id="sc-name" type="text" maxlength="24" placeholder="Name" aria-label="Shortcut name"
       autocomplete="off" autocapitalize="sentences" spellcheck="false">
-    <div class="seq" id="sc-seq" aria-live="polite"></div>
+    <div class="seq" id="sc-seq" role="group" aria-label="Steps, tap one to remove it"></div>
     <div class="count" id="sc-count"></div>
     <div class="palette" id="sc-palette" role="group" aria-label="Add a step"></div>
     <div class="addtext">
@@ -465,6 +562,31 @@ INDEX_HTML = r"""<!DOCTYPE html>
     <div class="sheet-actions">
       <button class="sys" id="sc-close" type="button">Cancel</button>
       <button class="sys" id="sc-save" type="button">Save</button>
+    </div>
+  </div>
+</div>
+
+<div id="menu" class="overlay" role="dialog" aria-modal="true" aria-labelledby="menu-title">
+  <div class="sheet">
+    <h2 id="menu-title">Settings</h2>
+    <p id="menu-info"></p>
+    <label class="row" id="row-awake"><span>Keep screen on<small>While the remote is open. Uses more battery.</small></span>
+      <input id="set-awake" type="checkbox" role="switch"></label>
+    <label class="row" id="row-haptics"><span>Vibrate on press</span>
+      <input id="set-haptics" type="checkbox" role="switch"></label>
+    <button class="sys" id="menu-reset" type="button">Reset PS5 link…</button>
+    <button class="sys danger" id="logout" type="button">Sign out</button>
+    <button class="sys" id="menu-close" type="button">Done</button>
+  </div>
+</div>
+
+<div id="confirm" class="overlay" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <div class="sheet">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="sheet-actions">
+      <button class="sys" id="confirm-cancel" type="button">Cancel</button>
+      <button class="sys" id="confirm-ok" type="button"></button>
     </div>
   </div>
 </div>
@@ -485,7 +607,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   // Prettier glyphs for feedback.
   const GLYPH = { CROSS:'✕', CIRCLE:'○', SQUARE:'□', TRIANGLE:'△',
-                  UP:'▲', DOWN:'▼', LEFT:'◀', RIGHT:'▶', PS:'PS', OPTIONS:'Options',
+                  UP:'▲', DOWN:'▼', LEFT:'◀︎', RIGHT:'▶︎', PS:'PS', OPTIONS:'Options',
                   SHARE:'Create', TOUCHPAD:'Pad', HOME:'Home', WAIT:'Wait 1s' };
   const TEXT_STEP = 'TEXT:';
   const isTextStep = (step) => typeof step === 'string' && step.startsWith(TEXT_STEP);
@@ -512,6 +634,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
 
   const socketOpen = () => !!ws && ws.readyState === 1;
   const isReady = () => !!(lastStatus && lastStatus.session_ready) && socketOpen();
+  let dismissedProblem = null;
   function phase() {
     if (lastStatus && lastStatus.phase) return lastStatus.phase;
     if (lastStatus && lastStatus.linking) return 'linking';
@@ -524,6 +647,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
     render();
   }
 
+  const PHASE_TEXT = {
+    clearing: 'PS5 is closing the last session…',
+    resetting: 'Resetting: PS5 going to rest mode…',
+    resting: 'Going to rest mode…',
+  };
   function deriveState() {
     if (signedOut) return ['auth', 'Signed out'];
     if (document.hidden) return ['connecting', 'Paused'];
@@ -533,7 +661,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       const left = Math.ceil(WAKE_SECONDS - (Date.now() - wakeStartedAt) / 1000);
       return ['waking', left > 0 ? 'Waking console… about ' + left + ' s' : 'Still waking…'];
     }
-    if (p) return ['linking', 'Linking…'];
+    if (p) return ['linking', PHASE_TEXT[p] || 'Linking…'];
     if (!socketOpen()) return ['connecting', lastStatus ? 'Reconnecting…' : 'Connecting…'];
     if (!lastStatus) return ['connecting', 'Connecting…'];
     const s = lastStatus;
@@ -562,8 +690,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
     linkBtn.textContent = inFlight ? 'Stop' : (state === 'ready' ? 'Unlink' : 'Link');
     linkBtn.classList.toggle('linked', state === 'ready');
     linkBtn.classList.toggle('busy', inFlight);
-    wakeBtn.disabled = inFlight;
-    wakeBtn.textContent = state === 'waking' ? 'Waking…' : 'Wake';
+    const on = consoleOn();
+    wakeBtn.disabled = inFlight || state === 'offline' || state === 'connecting';
+    wakeBtn.textContent = state === 'waking' ? 'Waking…' : (on ? 'Rest mode' : 'Wake');
+    renderAlert();
+  }
+  const consoleOn = () => !!(lastStatus && (lastStatus.on || lastStatus.session_ready));
+
+  // A failed link stays on screen, with the ways out, until it is dealt with.
+  function renderAlert() {
+    const problem = !signedOut && !serverDown && !phase() && lastStatus && lastStatus.problem;
+    if (phase()) dismissedProblem = null;   // a new attempt may fail the same way
+    const show = !!problem && problem.message !== dismissedProblem;
+    if (show && $('alert-text').textContent !== problem.message) $('alert-text').textContent = problem.message;
+    if (!show) $('alert-text').textContent = '';
+    const canReset = show && problem.kind !== 'error', stuck = show && problem.kind === 'stuck';
+    $('alert-reset').hidden = !canReset;
+    $('alert-reset').classList.toggle('primary', stuck);   // retrying a stuck console rarely helps
+    $('alert-retry').classList.toggle('primary', !stuck);
+    $('alert').hidden = !show;
   }
 
   // --- websocket with auto-reconnect ---
@@ -607,13 +752,13 @@ INDEX_HTML = r"""<!DOCTYPE html>
         clearTimeout(p.timer);
         if (m.error) p.reject(new Error(m.error));
         else p.resolve(m);
-      } else if (m.error) {
+      } else if (m.error && !m.link_failed) {
         note(m.error);
       }
       if (m.keyboard) { kbPushAt = Date.now(); applyKeyboard(m.keyboard); }
       if (m.linked) settleLinkWait();
       else if (m.link_failed) settleLinkWait(m.error);
-      if (m.linking || m.linked) refreshStatus();
+      if (m.linking || m.linked || m.link_failed || m.changed) refreshStatus();
     } catch (_) {} };
   }
   function scheduleReconnect() { clearTimeout(reconnectTimer); reconnectTimer = setTimeout(connect, 1200); }
@@ -643,8 +788,11 @@ INDEX_HTML = r"""<!DOCTYPE html>
       if (e.message !== 'not connected' && e.message !== 'connection lost') note(e.message);
     });
   }
+  function buzz() {
+    if (socketOpen() && navigator.vibrate && prefGet('haptics') !== '0') navigator.vibrate(8);
+  }
   function sendPress(name) {
-    if (socketOpen() && navigator.vibrate) navigator.vibrate(8);
+    buzz();
     pressFeedback(name, sendTracked({ action: 'press', button: name }));
   }
 
@@ -694,7 +842,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   let migrating = false;
   function goOnline() {
     if (signedOut || document.hidden || migrating) return;
-    clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling();
+    clearTimeout(reconnectTimer); connect(); refreshStatus(); startPolling(); holdScreen();
   }
   function goOffline() {
     if (signedOut) return;
@@ -746,6 +894,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
     el.addEventListener('pointerleave', release);
     el.addEventListener('pointercancel', release);
     el.addEventListener('contextmenu', (e) => e.preventDefault());
+    // Screen readers and switch control click without any pointer events.
+    el.addEventListener('click', (e) => {
+      if (e.detail === 0) pressFeedback(btn, sendTracked({ action: 'tap', buttons: [btn] }));
+    });
   }
   document.querySelectorAll('.btn[data-btn]').forEach(bind);
 
@@ -753,14 +905,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // to the home screen, so this button sends a timed hold.
   const HOME_HOLD_SECONDS = 1.2;
   const homeBtn = $('home-btn');
-  homeBtn.addEventListener('pointerdown', (e) => {
-    e.preventDefault();
+  homeBtn.addEventListener('pointerdown', (e) => { e.preventDefault(); goHome(); });
+  homeBtn.addEventListener('click', (e) => { if (e.detail === 0) goHome(); });
+  function goHome() {
     if (homeBtn.classList.contains('active')) return;
     homeBtn.classList.add('active');
     setTimeout(() => homeBtn.classList.remove('active'), 200);
-    if (socketOpen() && navigator.vibrate) navigator.vibrate(8);
+    buzz();
     pressFeedback('HOME', sendTracked({ action: 'hold', button: 'PS', duration: HOME_HOLD_SECONDS }));
-  });
+  }
   homeBtn.addEventListener('contextmenu', (e) => e.preventDefault());
 
   // --- analog sticks (touch drag + WASD/IJKL) ---
@@ -843,11 +996,15 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // --- physical keyboard control (press/release, so holds repeat) ---
   const KEYMAP = {
     ArrowUp: 'UP', ArrowDown: 'DOWN', ArrowLeft: 'LEFT', ArrowRight: 'RIGHT',
-    Enter: 'CROSS', Backspace: 'CIRCLE', Tab: 'PS',
+    Enter: 'CROSS', ' ': 'CROSS', Backspace: 'CIRCLE', Tab: 'PS',
+    // By position, because the number row types letters on some layouts (Czech).
+    Digit1: 'L1', Digit2: 'L2', Digit9: 'R1', Digit0: 'R2',
+    KeyC: 'SQUARE', KeyV: 'TRIANGLE', KeyP: 'OPTIONS',
   };
+  const keyOf = (e) => (KEYMAP[e.code] ? e.code : (e.key || ''));
   const held = new Set();
   const btnEls = (name) => document.querySelectorAll('.btn[data-btn="' + name + '"]');
-  const keysDisabled = () => signedOut || editor.classList.contains('show') ||
+  const keysDisabled = () => signedOut || !!document.querySelector('.overlay.show') ||
     document.activeElement === typeInput;
   function releaseKeyboard() {
     held.forEach((key) => {
@@ -868,7 +1025,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     // Browser shortcuts stay with the browser. macOS also withholds the letter's
     // keyup while Cmd is down, so let go of anything held rather than stick.
     if (e.ctrlKey || e.metaKey || e.altKey) { releaseKeyboard(); return; }
-    const key = e.key || '';
+    const key = keyOf(e);
     const sk = STICK_KEYS[key.toLowerCase()];
     if (sk) {
       e.preventDefault();
@@ -877,6 +1034,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       recomputeStick(sk[0]);
       return;
     }
+    if (e.code === 'KeyH') { e.preventDefault(); if (!e.repeat) goHome(); return; }
     const b = KEYMAP[key];
     if (!b) return;
     e.preventDefault();                 // stop Backspace=back, arrows=scroll
@@ -888,7 +1046,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   });
   window.addEventListener('keyup', (e) => {
     if (keysDisabled()) return;
-    const key = e.key || '';
+    const key = keyOf(e);
     const stickKey = key.toLowerCase();
     const sk = STICK_KEYS[stickKey];
     if (sk) {
@@ -920,7 +1078,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
       releaseAll();
       typeInput.value = '';
       // A running shortcut types for itself and keeps Esc for Cancel.
-      if (!run && !editor.classList.contains('show') && !signedOut) typeInput.focus();
+      if (!run && !document.querySelector('.overlay.show') && !signedOut) typeInput.focus();
     } else if (document.activeElement === typeInput) {
       typeInput.blur();
     }
@@ -966,18 +1124,18 @@ INDEX_HTML = r"""<!DOCTYPE html>
   // Wake and Link report through the shared status, so every open page agrees.
   async function bringUp(path, startPhase) {
     pendingPhase = startPhase; stopRequested = false;
+    dismissedProblem = null;
     render();
     setTimeout(refreshStatus, 250);
-    try {
-      await api(path);
-      return true;
-    } catch (e) {
-      if (!stopRequested && e.message !== 'signed out') note(e.message);
-      return false;
-    } finally {
-      pendingPhase = null;
-      await refreshStatus();
-    }
+    let failure = null;
+    try { await api(path); }
+    catch (e) { failure = e; }
+    pendingPhase = null;
+    await refreshStatus();
+    // The alert explains link problems; anything else goes in the status bar.
+    const explained = lastStatus && lastStatus.problem;
+    if (failure && !explained && !stopRequested && failure.message !== 'signed out') note(failure.message);
+    return !failure;
   }
   async function stopBringUp() {
     stopRequested = true;
@@ -985,7 +1143,93 @@ INDEX_HTML = r"""<!DOCTYPE html>
     refreshStatus();
   }
 
-  wakeBtn.addEventListener('click', () => { if (!phase()) bringUp('/api/wake', 'waking'); });
+  wakeBtn.addEventListener('click', async () => {
+    if (phase()) return;
+    if (!consoleOn()) { bringUp('/api/wake', 'waking'); return; }
+    const app = lastStatus.app ? lastStatus.app + ' will be suspended.' : 'Anything running will be suspended.';
+    if (await ask('Put the PS5 in rest mode?', app, 'Rest mode')) {
+      cancelRun();
+      bringUp('/api/standby', 'resting');
+    }
+  });
+
+  // --- sheets: settings and confirmation ---
+  const menu = $('menu'), confirmBox = $('confirm');
+  let answer = null, sheetOpener = null;
+  function openSheet(sheet, focus) {
+    releaseAll();
+    sheetOpener = document.activeElement;
+    sheet.classList.add('show');
+    focus.focus();
+  }
+  function closeSheet(sheet) {
+    if (!sheet.classList.contains('show')) return;
+    sheet.classList.remove('show');
+    if (sheetOpener && sheetOpener.blur) sheetOpener.blur();   // keys go back to the console
+  }
+  function ask(title, text, action) {
+    if (answer) answer(false);
+    $('confirm-title').textContent = title;
+    $('confirm-text').textContent = text;
+    $('confirm-ok').textContent = action;
+    openSheet(confirmBox, $('confirm-cancel'));
+    return new Promise((resolve) => { answer = resolve; });
+  }
+  function settle(yes) {
+    closeSheet(confirmBox);
+    const done = answer;
+    answer = null;
+    if (done) done(yes);
+  }
+  $('confirm-ok').addEventListener('click', () => settle(true));
+  $('confirm-cancel').addEventListener('click', () => settle(false));
+  confirmBox.addEventListener('click', (e) => { if (e.target === confirmBox) settle(false); });
+  menu.addEventListener('click', (e) => { if (e.target === menu) closeSheet(menu); });
+  $('menu-close').addEventListener('click', () => closeSheet(menu));
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (confirmBox.classList.contains('show')) { e.stopPropagation(); settle(false); }
+    else if (menu.classList.contains('show')) { e.stopPropagation(); closeSheet(menu); }
+  });
+
+  $('menu-btn').addEventListener('click', () => {
+    const s = lastStatus;
+    $('menu-info').textContent = s ? 'Console ' + s.host + ' · signed in to PSN as ' + s.user : '';
+    $('set-awake').checked = prefGet('awake') === '1';
+    $('set-haptics').checked = prefGet('haptics') !== '0';
+    openSheet(menu, $('menu-close'));
+  });
+  $('row-haptics').hidden = !navigator.vibrate;
+  $('row-awake').hidden = !('wakeLock' in navigator);
+  $('set-haptics').addEventListener('change', (e) => { prefSet('haptics', e.target.checked ? '1' : '0'); buzz(); });
+  $('set-awake').addEventListener('change', (e) => { prefSet('awake', e.target.checked ? '1' : '0'); holdScreen(); });
+
+  // The browser drops the lock whenever the page is hidden, so ask again on return.
+  let screenLock = null;
+  async function holdScreen() {
+    if (!('wakeLock' in navigator)) return;
+    const want = prefGet('awake') === '1' && !document.hidden && !signedOut;
+    try {
+      if (want && (!screenLock || screenLock.released)) screenLock = await navigator.wakeLock.request('screen');
+      else if (!want && screenLock) { const lock = screenLock; screenLock = null; await lock.release(); }
+    } catch (_) {}   // refused, e.g. in low power mode
+  }
+
+  async function resetLink() {
+    const yes = await ask('Reset the PS5 link?',
+      'The PS5 goes into rest mode, wakes up and links again. It takes about a minute, and anything running is suspended.',
+      'Reset link');
+    if (!yes) return;
+    cancelRun();
+    if (await bringUp('/api/reset', 'resetting')) showSent('Link reset', 'ok');
+  }
+  $('menu-reset').addEventListener('click', () => { closeSheet(menu); resetLink(); });
+  $('alert-reset').addEventListener('click', resetLink);
+  $('alert-retry').addEventListener('click', () => { if (!phase()) bringUp('/api/connect', 'linking'); });
+  $('alert-close').addEventListener('click', () => {
+    dismissedProblem = lastStatus && lastStatus.problem ? lastStatus.problem.message : null;
+    render();
+  });
   linkBtn.addEventListener('click', async () => {
     if (phase()) { stopBringUp(); return; }
     if (lastStatus && lastStatus.session_ready) {
@@ -1016,7 +1260,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   const STEP_GAP = 450, WAIT_STEP = 1000, SETTLE_AFTER_LINK = 1500;
   const LINK_WAIT = 100000;   // longer than the server's wake + link timeouts
   const STEPS = ['UP', 'DOWN', 'LEFT', 'RIGHT', 'CROSS', 'CIRCLE', 'SQUARE', 'TRIANGLE', 'OPTIONS',
-                 'PS', 'HOME', 'L1', 'R1', 'L2', 'R2', 'WAIT'];
+                 'PS', 'HOME', 'L1', 'R1', 'L2', 'R2', 'SHARE', 'TOUCHPAD', 'L3', 'R3', 'WAIT'];
   const STEP_SET = new Set(STEPS);
   const MAX_TEXT_STEP = 64, TEXT_WAIT_SECONDS = 6;
   const validTextStep = (step) => isTextStep(step) && step.length > TEXT_STEP.length &&
@@ -1234,20 +1478,23 @@ INDEX_HTML = r"""<!DOCTYPE html>
     b.addEventListener('click', () => { if (draft.length < MAX_STEPS) { draft.push(step); renderDraft(); } });
     $('sc-palette').append(b);
   });
-  function renderDraft() {
+  function renderDraft(removed) {
     scSeq.replaceChildren();
     if (!draft.length) {
       const empty = document.createElement('em');
       empty.textContent = 'Tap buttons below to add steps.';
       scSeq.append(empty);
     }
-    draft.forEach((step) => {
-      const s = document.createElement('span');
+    draft.forEach((step, i) => {
+      const s = document.createElement('button');
+      s.type = 'button';
       s.textContent = glyph(step);
+      s.setAttribute('aria-label', 'Remove step ' + (i + 1) + ', ' + glyph(step));
+      s.addEventListener('click', () => { draft.splice(i, 1); renderDraft(i); });
       scSeq.append(s);
     });
-    scSeq.scrollTop = scSeq.scrollHeight;
-    scCount.textContent = draft.length + ' / ' + MAX_STEPS + ' steps';
+    if (removed === undefined) scSeq.scrollTop = scSeq.scrollHeight;
+    scCount.textContent = (draft.length ? 'Tap a step to remove it · ' : '') + draft.length + ' / ' + MAX_STEPS;
     $('sc-save').disabled = !draft.length || !scName.value.trim();
   }
   function openEditor(index) {
@@ -1267,7 +1514,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     if (!shortcuts.length) editingChips = false;
     renderChips();
   }
-  scName.addEventListener('input', renderDraft);
+  scName.addEventListener('input', () => renderDraft());
   const scText = $('sc-text');
   function addTextStep() {
     const step = TEXT_STEP + scText.value.trim();
@@ -1281,8 +1528,10 @@ INDEX_HTML = r"""<!DOCTYPE html>
   $('sc-undo').addEventListener('click', () => { draft.pop(); renderDraft(); });
   $('sc-clear').addEventListener('click', () => { draft = []; renderDraft(); });
   $('sc-close').addEventListener('click', closeEditor);
-  $('sc-delete').addEventListener('click', () => {
-    if (editIndex >= 0) shortcuts.splice(editIndex, 1);
+  $('sc-delete').addEventListener('click', async () => {
+    const index = editIndex, sc = shortcuts[index];
+    if (!sc || !await ask('Delete “' + sc.name + '”?', 'This removes the shortcut from this browser.', 'Delete')) return;
+    if (shortcuts[index] === sc) shortcuts.splice(index, 1);
     closeEditor();
     persistShortcuts();
   });
@@ -1295,7 +1544,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     persistShortcuts();
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && editor.classList.contains('show')) { e.stopPropagation(); closeEditor(); }
+    if (e.key === 'Escape' && editor.classList.contains('show') && !confirmBox.classList.contains('show')) { e.stopPropagation(); closeEditor(); }
   });
 
   // --- sign-in ---
@@ -1313,6 +1562,8 @@ INDEX_HTML = r"""<!DOCTYPE html>
     failPending('signed out');
     if (ws) { try { ws.close(); } catch (_) {} }
     closeEditor();
+    closeSheet(menu);
+    settle(false);
     signinError.textContent = expired ? 'Your session ended. Sign in again.' : '';
     signin.classList.add('show');
     render();
@@ -1379,6 +1630,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     }
   });
   $('logout').addEventListener('click', async () => {
+    closeSheet(menu);
     cancelRun();
     releaseAll();
     try { await fetch('/api/logout', { method: 'POST' }); } catch (_) {}

@@ -160,13 +160,31 @@ Remote Play session open 24/7. It links only when you use it:
 - Pressing a button auto-links; the **Link/Unlink** button links/releases manually.
 - After `--idle-timeout` seconds of inactivity (default 120) the session is
   auto-released, freeing the console for the official Remote Play app or anyone else.
+- With no page open, it is released after 60 seconds at most, so a closed browser
+  never keeps the console busy.
+- A PS5 refuses a new session for 8-9 seconds after the last one ends. The server
+  waits that out before linking again ("PS5 is closing the last session…"),
+  because asking too early can block the console for another 30-40 seconds.
 - Only one Remote Play session can exist per console at a time — so while linked,
   the official app can't connect; Unlink (or wait for idle) to hand it back.
 
+**If linking fails**, the page says why and keeps saying so until you act on it.
+When the PS5's own Remote Play service is stuck (it accepts the sign-in, then never
+starts a session), **Reset link** puts the console into rest mode, wakes it and
+links again. That takes about a minute and suspends whatever is running, so it
+always asks first.
+
 ### Web UI controls
+
+**Power.** The button next to Link reads *Wake* or *Rest mode*, depending on the
+console. Rest mode asks first.
+
+**Settings** (the sliders icon) has *Keep screen on*, *Vibrate on press*, *Reset PS5
+link* and *Sign out*. Options your browser does not support are hidden.
 
 **Two layouts.** Phones open in **Remote**, a one-handed TV remote; other devices
 open in **Gamepad**. The switch at the top is remembered per browser.
+Both rearrange to fit a phone held sideways.
 
 **TV remote.** A large D-pad with OK (✕), plus Back (○), Home, Menu (a short PS
 press, which opens the control center) and Options. Home holds the PS button for
@@ -177,7 +195,7 @@ power are not available.
 **Shortcuts.** *Wake & Home* links (waking the console if needed) and goes to the
 home screen. **+ New** saves your own button sequence in this browser: up to 12
 shortcuts of up to 24 steps, including 1-second waits and text to type
-(**Add text**). Tap **Cancel** or press `Esc` to stop a running one; it also stops
+(**Add text**). Tap a step to remove it. Tap **Cancel** or press `Esc` to stop a running one; it also stops
 if the page is hidden.
 
 **App shortcuts.** Remote Play can't launch an app directly, so *Netflix*
@@ -212,9 +230,13 @@ keep scrolling. Drag either thumbstick — it springs back to center on release.
 | Arrow keys | D-pad (hold to repeat) |
 | `W` `A` `S` `D` | left stick |
 | `I` `J` `K` `L` | right stick |
-| Enter | CROSS (✕) |
+| Enter / Space | CROSS (✕) |
 | Backspace | CIRCLE (○) |
 | Tab | PS |
+| `H` | Home (holds PS) |
+| `C` `V` | SQUARE, TRIANGLE |
+| `P` | OPTIONS |
+| `1` `2` / `9` `0` | L1, L2 / R1, R2 |
 | Esc | stop a running shortcut |
 
 While the PS5 keyboard is open, keys go into the text bar instead.
@@ -246,6 +268,8 @@ no token and is what the Docker healthcheck calls, so it also suits uptime monit
 | POST | `/api/stick` | `{"stick":"left","x":0,"y":-1}` | set an analog stick (x/y in −1..1) |
 | POST | `/api/hold` | `{"button":"r2","duration":2}` | press+wait+release |
 | POST | `/api/wake` | | wake from rest |
+| POST | `/api/standby` | | put the console in rest mode |
+| POST | `/api/reset` | | clear a stuck link: rest mode, wake, link (suspends running apps) |
 | POST | `/api/text` | `{"text":"Netflix","submit":true,"wait":5}` | type into the open PS5 keyboard (`wait`: seconds to wait for it to open, max 10) |
 | POST | `/api/keyboard` | `{"accept":false}` | close the PS5 keyboard (accept submits, else cancel) |
 | GET | `/ws` | (WebSocket) | low-latency input stream |
@@ -394,6 +418,7 @@ Notes:
 cli.py      argparse front-end, interactive raw-key remote, `serve` command
 core.py     PS5 class: status / register / wake / one-shot async session + tap/hold
 service.py  PS5Service: warm, self-healing, on-demand session for the daemon
+teardown.py ends sessions completely; fixes what pyremoteplay leaves open
 keyboard.py remote on-screen keyboard; fixes pyremoteplay's control-channel framing
 server.py   aiohttp REST + WebSocket API, sign-in, Origin checks, idle auto-release
 auth.py     session cookies, login rate limit, trusted-proxy + Origin helpers
